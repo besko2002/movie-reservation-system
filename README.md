@@ -1,10 +1,14 @@
-# Movie Reservation System — REST API
+# Movie Reservation System & CineBook Frontend
 
-[![CI](https://github.com/besko2002/projects/actions/workflows/movie-reservation-system.yml/badge.svg)](https://github.com/besko2002/projects/actions/workflows/movie-reservation-system.yml)
+[![CI](https://github.com/besko2002/movie-reservation-system/actions/workflows/ci.yml/badge.svg)](https://github.com/besko2002/movie-reservation-system/actions/workflows/ci.yml)
 
-A cinema booking backend: browse movies and showtimes, hold seats for a few minutes, pay through
-Stripe Checkout, and cancel with a full refund before the show. API only — no frontend; explore it
-with Swagger UI at <http://localhost:8080/swagger-ui.html>.
+A cinema booking application with a Spring Boot REST API and a React customer booking website
+(**CineBook**): browse movies and showtimes, hold seats with a countdown timer, pay through Stripe
+Checkout, and cancel with a full refund before the show.
+
+- **CineBook UI**: <http://localhost:5177>
+- **Swagger UI**: <http://localhost:8093/swagger-ui.html> (or <http://localhost:8080/swagger-ui.html> in Docker)
+- **Actuator Health**: <http://localhost:8093/actuator/health>
 
 ## Overview & architecture
 
@@ -13,11 +17,11 @@ that each own their tables, entities and repositories. A module never touches an
 repository — it calls that module's public service.
 
 ```
-                ┌──────────────────── client (Swagger UI / Postman) ────────────────────┐
+                ┌──────────────────── client (CineBook / Swagger UI) ────────────────────┐
                 │                                                                       │
   users ──── movies ──── theaters ──── seatreservation ──── tickets ────────────► Stripe
     │           │            │               │                  │
-    └───────────┴────────────┴─── PostgreSQL (one database, Flyway V1–V7) ───────┘
+    └───────────┴────────────┴─── PostgreSQL (one database, Flyway V1–V13) ──────┘
 ```
 
 | Module            | Responsibility |
@@ -40,12 +44,67 @@ JUnit 5 / Mockito / Testcontainers · Docker & Docker Compose.
 ## Prerequisites
 
 - **JDK 21** (`java -version` → 21). On macOS: `export JAVA_HOME=$(/usr/libexec/java_home -v 21)`.
-- **Docker Desktop** (or another Docker engine) — needed for PostgreSQL, for the Testcontainers
-  tests and for the container image.
+- **PostgreSQL 16**, either native or in Docker. Docker Desktop (or another Docker engine)
+  is needed only for the Testcontainers tests and optional container builds/runs.
 - Optional: the [Stripe CLI](https://docs.stripe.com/stripe-cli) to exercise real payments.
 - No local Maven install required; use `./mvnw`.
 
 ## Quick start
+
+### Native macOS (no Docker at runtime)
+
+See [the shared native setup guide](https://github.com/besko2002/projects/blob/ae475d9bad311088c5630f49c217e59ea7899ac4/NATIVE.md). It uses Java 21 and a native
+PostgreSQL 16 database. From a checkout of the legacy projects repository, use:
+
+```bash
+python3 scripts/native.py start movies
+python3 scripts/native.py stop movies
+```
+
+- **CineBook UI**: <http://localhost:5177>
+- **Native Swagger**: <http://localhost:8093/swagger-ui.html>
+- **Native API Port**: **8093** (avoids conflicting with the microservices gateway at 8080)
+- Private settings are stored in `../.native/config/movies.json` outside the Git repo;
+  Stripe still requires your own test keys for real payments.
+
+### CineBook customer frontend (`frontend/`)
+
+Built with React 18, TypeScript, Vite, React Router, Vitest, Testing Library, and ESLint.
+Runs on port 5177 with Vite proxy forwarding `/api` and `/payment` to `http://localhost:8093`.
+
+#### Screens
+1. **Home**: Now showing movie grid, featured hero, day selector, genre filter chips, and search.
+2. **Movie & Showtimes**: Detailed synopsis, runtime, genre chips, and showtime slots grouped by cinema hall.
+3. **Seat Selection**: Interactive hall seat grid (Standard & VIP seats), real-time hold countdown timer, pricing summary, and Stripe checkout trigger.
+4. **Payment Success**: Webhook-confirmed ticket status polling, entry code, and downloadable/printable cinema ticket voucher.
+5. **My Tickets**: Tabbed ticket management (`Upcoming`, `Past`, `Cancelled & refunded`), with in-app cancellation and automated Stripe refund processing.
+6. **Authentication**: Sign in and registration modals/pages with Google Identity Services SSO and email/password.
+7. **Password Recovery**: Self-service 30-minute tokenized password reset (`/forgot-password` and `/reset-password`).
+8. **Staff Admin Console**: Staff-only administration panel (`/admin`) for movies catalogue, genres classification, halls & seating grids, showtimes with bulk scheduler, and business reports (revenue, hall occupancy, tickets ledger).
+
+Screenshots are catalogued under `docs/screenshots/frontend/`:
+- `1-home.png`
+- `2-movie-showtimes.png`
+- `3-seat-selection.png`
+- `4-payment-success.png`
+- `5-my-tickets.png`
+- `6-sign-in.png`
+- `7-register.png`
+- `8-mobile-375px.png`
+- `9-forgot-password.png`
+- `10-reset-password.png`
+- `11-admin-movies.png`
+- `12-admin-showtimes.png`
+- `13-admin-reports.png`
+
+#### Accessibility & Contrast
+All color combinations strictly comply with WCAG 2.1 AA (≥ 4.5:1 for standard text, ≥ 3:1 for UI boundaries). Faint secondary text is elevated to `#9298ba` (> 5.5:1 on background `#0b0d16`). Seats feature dual sensory indicators (shape/color + diamond `◆`, checkmark `✓`, clock `⏱`, and cross `✕` symbols) with full screen-reader ARIA labeling. Reduced-motion preferences are honored.
+
+#### Design Scope & Limitations
+- Strict adherence to the backend API: unsupported mock data (star ratings, trailers, coming soon tab, QR codes) is intentionally omitted.
+- Public deployment is out of scope; runs natively or via Docker. Stripe test mode operates with test card `4242 4242 4242 4242`.
+
+### Docker alternatives
 
 Copy the example environment first (optional for local runs — every value has a sane default):
 
@@ -113,12 +172,17 @@ Every setting is an environment variable (`src/main/resources/application.yml` h
 | `TICKET_CANCELLATION_CUTOFF_HOURS` | `2` | A PAID ticket can be cancelled (full refund) only until this many hours before the showtime. |
 | `TICKET_CHECKOUT_MINUTES` | `35` | Payment window: both the Checkout Session's `expires_at` and the extended seat-hold expiry. Stripe accepts 30–1440; outside that range the app fails to start. |
 | `SCHEDULE_BUFFER_MINUTES` | `15` | Cleaning time added after the movie duration when computing a schedule's `end_time`. |
-| `SCHEDULE_ZONE` | `UTC` | Business time zone used to interpret `GET /api/schedules?date=yyyy-MM-dd`. |
+| `SCHEDULE_ZONE` | `UTC` | Cinema time zone (IANA, e.g. `Africa/Cairo`). The admin panel enters and lists showtimes in this zone, the starting catalogue is planned in it, and it interprets `GET /api/schedules?date=yyyy-MM-dd`. |
 | `RESERVATION_HOLD_MINUTES` | `10` | How long a seat hold stays valid. |
 | `RESERVATION_MAX_SEATS` | `10` | Maximum seats per hold request. |
 | `RESERVATION_MAX_SEATS_PER_USER` | `8` | Maximum active seats (held or paid) one user may occupy in one schedule. |
 | `RESERVATION_SWEEP_MS` | `60000` | Interval of the expired-hold sweeper, in milliseconds. |
 | `APP_BASE_URL` | `http://localhost:8080` | Absolute base URL used to build Stripe success/cancel return URLs. |
+| `GOOGLE_CLIENT_ID` | *(empty)* | Google OAuth Web Client ID for Google Identity Services token verification. |
+| `RESEND_API_KEY` | *(empty)* | Resend HTTPS API key for sending password reset emails. |
+| `MAIL_FROM` | *(empty)* | Sender address for outgoing emails (e.g. `CineBook <boxoffice@example.com>`). |
+
+Configure private settings securely without echoing secrets using `python3 scripts/setup-private-config.py`.
 
 For deployment, activate `SPRING_PROFILES_ACTIVE=prod`, supply strong `JWT_SECRET`,
 `ADMIN_PASSWORD` and `DB_PASSWORD`, and terminate HTTPS before the API. The `prod` profile
@@ -150,6 +214,7 @@ password: Admin@12345
 | ------------- | ---- | ----------- |
 | `POST /api/auth/register` | public | Create an account (role `USER`) and return a token. |
 | `POST /api/auth/login` | public | Exchange email + password for an access token. |
+| `POST /api/auth/logout` | USER | Revoke all issued JWTs for this account; sign in again for a new token. |
 | `GET /api/users/me` | USER | Profile of the token owner. |
 
 ### Movies (`movies`)
@@ -177,6 +242,7 @@ password: Admin@12345
 | Method & path | Auth | Description |
 | ------------- | ---- | ----------- |
 | `GET /api/schedules?movieId=&theaterId=&date=&from=&to=&page=&size=&sort=` | public | Paged showtimes; `date` is a local date in `SCHEDULE_ZONE`, `from`/`to` are ISO-8601 instants compared as `[from, to)`. |
+| `GET /api/schedules/settings` | public | `{zone, bufferMinutes}`: the cinema time zone (`SCHEDULE_ZONE`) and cleaning buffer the admin UI plans in |
 | `GET /api/schedules/{id}` | public | One showtime with movie, theater and prices. |
 | `POST /api/schedules` | ADMIN | Create a showtime (`endTime` computed, overlaps rejected). |
 | `PUT /api/schedules/{id}` | ADMIN | Replace a showtime (overlap check runs again). |
@@ -211,7 +277,6 @@ password: Admin@12345
 | `GET /api/tickets/{id}` | USER | One ticket (your own; an ADMIN may read any). |
 | `DELETE /api/tickets/{id}` | USER | Cancel a ticket; a pending one also expires its Stripe page, a PAID one is refunded in full if the cutoff has not passed. A payment that still lands after cancellation is refunded by the webhook. |
 | `POST /api/payments/stripe/webhook` | Stripe signature | Webhook deliveries; public route, authenticated by the `Stripe-Signature` header. |
-| `POST /api/auth/logout` | USER | Revoke all issued JWTs for this account; sign in again for a new token. |
 | `GET /payment/success`, `/payment/cancel` | public | Non-sensitive browser return pages; the verified webhook, not the redirect, confirms payment. |
 
 ### Admin reports (`tickets`)
@@ -320,6 +385,13 @@ curl -s -X DELETE "$BASE/api/tickets/7" -H "Authorization: Bearer $TOKEN"   # fu
 If nothing is paid before the deadline, the expiry sweeper releases the holds and the seats become
 available again.
 
+## Checkout transaction boundaries
+
+Checkout commits the ticket, seat holds, and a provider attempt before calling Stripe. A timeout
+retries the saved parameters with the same idempotency key. If Stripe explicitly rejects the
+expired creation window, a short transaction replaces the attempt and extends the existing seat
+holds. A separate transaction records the returned session only while the ticket is still pending.
+
 ## How double booking is prevented
 
 Two layers, and the decisive one is in the database:
@@ -375,7 +447,9 @@ JAVA_HOME=$(/usr/libexec/java_home -v 21) ./mvnw clean verify
 ```
 
 Unit tests plus `@SpringBootTest` integration tests that start a **real PostgreSQL 16 via
-Testcontainers** — Docker must be running. No test ever calls Stripe over the network: every payment
+Testcontainers** — Docker must be running. Without Docker, run the same suite against throwaway
+databases on the native PostgreSQL server: `python3 scripts/native.py test movies` from the
+legacy projects checkout (see [NATIVE.md](https://github.com/besko2002/projects/blob/ae475d9bad311088c5630f49c217e59ea7899ac4/NATIVE.md)). No test ever calls Stripe over the network: every payment
 goes through the `PaymentGateway` port, which is stubbed in tests. The suite covers the late-payment
 refund, concurrent checkout, unpaid and async payment events, amount and session mismatches, partial
 refunds, the per-user seat cap and the production-secret guard.
@@ -406,7 +480,7 @@ movie-reservation-system/
     │   │   └── users/              # register/login, profile, admin seeding
     │   └── resources
     │       ├── application.yml
-    │       └── db/migration/       # V1__baseline … V7__create_tickets
+    │       └── db/migration/       # V1__baseline … V10__prevent_schedule_overlaps
     └── test/java/com/example/moviereservation
         ├── TestcontainersConfiguration.java   # shared PostgreSQL 16 container
         ├── ApiDocsTest.java, ApplicationContextAndFlywayTest.java
@@ -416,3 +490,36 @@ movie-reservation-system/
 ## License
 
 Apache License 2.0.
+
+### Stripe staging checklist
+
+Run the staging override on a separate host or Docker context with a fresh
+PostgreSQL volume. Supply a private env file with `DB_PASSWORD`, `JWT_SECRET`,
+`ADMIN_EMAIL`, `ADMIN_PASSWORD`, the public HTTPS `APP_BASE_URL`, a Stripe
+**test-mode** secret key, and the matching staging webhook signing secret.
+Publish HTTPS through a reverse proxy to the app's loopback port (18093 by
+default). Set `TRUSTED_PROXIES` to the exact proxy peer address regex and
+overwrite forwarded headers at the proxy. Postgres is reachable only on the Compose network.
+
+```sh
+docker compose --env-file .env.staging -f docker-compose.yml \
+  -f docker-compose.staging.yml --profile app up -d --build --wait
+```
+
+Register the Stripe test endpoint at `/api/payments/stripe/webhook`. Verify an
+approved checkout becomes paid after the signed event, a repeat event leaves one
+payment, an expired checkout releases its seats, and an eligible cancellation
+creates one refund in Stripe. Check the database state and Stripe dashboard for
+each case before switching to a separate live configuration.
+
+### Render portfolio deployment
+
+Create a Docker web service with the root directory left blank,
+Dockerfile path `Dockerfile`, port `8080`, and health check
+`/actuator/health`. Provide the JDBC `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`,
+`JWT_SECRET` and unique `ADMIN_EMAIL` and `ADMIN_PASSWORD` in the Render
+environment. Use `SPRING_PROFILES_ACTIVE=prod` for a catalogue demo. For
+test-mode checkout, set `SPRING_PROFILES_ACTIVE=prod,staging`, provide the Stripe
+test key and webhook secret, and use the generated Render HTTPS URL when
+registering the webhook at `/api/payments/stripe/webhook`. The app uses that
+Render URL for payment returns unless you set `APP_BASE_URL`.

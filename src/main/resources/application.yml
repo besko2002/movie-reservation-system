@@ -7,6 +7,12 @@ spring:
     username: ${DB_USERNAME:movie}
     password: ${DB_PASSWORD:movie}
     driver-class-name: org.postgresql.Driver
+    hikari:
+      data-source-properties:
+        # Keep PostgreSQL's DETAIL line (e.g. "Key (email)=(...) already exists") out of exception
+        # messages, so neither Hibernate's SQL error log nor any handler can print user data (CB-32).
+        # The structured error (SQLSTATE, constraint name) is still available to the code.
+        logServerErrorDetail: false
 
   jpa:
     hibernate:
@@ -50,7 +56,7 @@ app:
     # Interval of the expiry sweeper, in milliseconds.
     sweep-ms: ${RESERVATION_SWEEP_MS:60000}
   # Absolute base URL of this API, used to build the Stripe Checkout success/cancel return URLs.
-  base-url: ${APP_BASE_URL:http://localhost:8080}
+  base-url: ${APP_BASE_URL:${RENDER_EXTERNAL_URL:http://localhost:8080}}
   stripe:
     # Empty by default on purpose: the application must start without Stripe credentials. While the
     # key is blank, PaymentGatewayConfig publishes DisabledPaymentGateway and every endpoint that
@@ -74,6 +80,12 @@ app:
     email: ${ADMIN_EMAIL:admin@cinema.local}
     password: ${ADMIN_PASSWORD:Admin@12345}
     name: ${ADMIN_NAME:System Admin}
+  google:
+    client-id: ${GOOGLE_CLIENT_ID:}
+  email:
+    resend-api-key: ${RESEND_API_KEY:}
+    mail-from: ${MAIL_FROM:noreply@cinebook.local}
+    frontend-base-url: ${FRONTEND_BASE_URL:${app.base-url:http://localhost:8080}}
 
 management:
   endpoints:

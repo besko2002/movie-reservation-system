@@ -2,6 +2,7 @@ package com.example.moviereservation.tickets;
 
 import com.example.moviereservation.common.ServiceUnavailableException;
 import com.stripe.StripeClient;
+import com.stripe.exception.InvalidRequestException;
 import com.stripe.exception.StripeException;
 import com.stripe.model.Refund;
 import com.stripe.model.checkout.Session;
@@ -57,6 +58,11 @@ class StripePaymentGateway implements PaymentGateway {
 
     @Override
     public PaymentSessionDto createCheckoutSession(CheckoutSessionRequest request) {
+        return createCheckoutSession(request, null);
+    }
+
+    @Override
+    public PaymentSessionDto createCheckoutSession(CheckoutSessionRequest request, String idempotencyKey) {
         SessionCreateParams.Builder params = SessionCreateParams.builder()
                 .setMode(SessionCreateParams.Mode.PAYMENT)
                 .setSuccessUrl(baseUrl + "/payment/success")
@@ -95,10 +101,22 @@ class StripePaymentGateway implements PaymentGateway {
         }
 
         try {
-            Session session = client.checkout().sessions().create(params.build());
-            log.info("Created Stripe Checkout Session {} for ticket {}", session.getId(), request.ticketId());
+            Session session = idempotencyKey == null || idempotencyKey.isBlank()
+                    ? client.checkout().sessions().create(params.build())
+                    : client.checkout().sessions().create(params.build(), RequestOptions.builder()
+                            .setIdempotencyKey(idempotencyKey)
+                            .build());
+            log.info("Created Stripe Checkout Session {} for ticket {} (idempotencyKey={})",
+                    session.getId(), request.ticketId(), idempotencyKey);
             return new PaymentSessionDto(session.getId(), session.getUrl(), toOffsetDateTime(session.getExpiresAt()));
         } catch (StripeException ex) {
+            if (ex instanceof InvalidRequestException invalid
+                    && Integer.valueOf(400).equals(invalid.getStatusCode())
+                    && "expires_at".equals(invalid.getParam())
+                    && request.expiresAt() != null
+                    && request.expiresAt().isBefore(OffsetDateTime.now().plusMinutes(TicketCheckoutWindow.MIN_MINUTES))) {
+                throw new CheckoutExpiryRejected();
+            }
             log.error("Stripe refused to create a Checkout Session for ticket {}", request.ticketId(), ex);
             throw new ServiceUnavailableException(
                     "The payment provider could not create a checkout session right now; please try again");

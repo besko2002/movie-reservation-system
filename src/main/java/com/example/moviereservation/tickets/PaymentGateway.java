@@ -27,6 +27,13 @@ import java.math.BigDecimal;
  */
 public interface PaymentGateway {
 
+    /** The provider rejected the expiry before creating a session for this attempt. */
+    class CheckoutExpiryRejected extends ServiceUnavailableException {
+        public CheckoutExpiryRejected() {
+            super("The payment provider rejected the checkout expiry");
+        }
+    }
+
     /**
      * Creates a hosted payment page for one ticket.
      *
@@ -36,6 +43,24 @@ public interface PaymentGateway {
      *                                    could not be reached
      */
     PaymentSessionDto createCheckoutSession(CheckoutSessionRequest request);
+
+    /**
+     * Creates a hosted payment page with a stable idempotency key, so retrying the same persisted
+     * attempt after a timeout or a lost response returns the <em>same</em> provider session instead
+     * of opening a second payable page.
+     *
+     * <p>The default keeps simple implementations working; a real provider implementation should
+     * override it.
+     *
+     * @param request        stable request payload persisted with the attempt
+     * @param idempotencyKey stable key for this attempt, safe to reuse on every retry
+     * @return the created (or previously created) session
+     * @throws ServiceUnavailableException when no payment provider is configured, or the provider
+     *                                    could not be reached
+     */
+    default PaymentSessionDto createCheckoutSession(CheckoutSessionRequest request, String idempotencyKey) {
+        return createCheckoutSession(request);
+    }
 
     /**
      * Refunds (part of) a captured payment.

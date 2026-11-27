@@ -60,13 +60,18 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.TOO_MANY_REQUESTS, ex.getMessage(), request);
     }
 
-    /**
-     * Method-security failures ({@code @PreAuthorize}) are rethrown so Spring Security's
-     * {@code ExceptionTranslationFilter} answers them with 401 or 403 through the security handlers,
-     * instead of the catch-all below turning them into 500s.
-     */
-    @ExceptionHandler({AccessDeniedException.class, AuthenticationException.class})
-    public void rethrowSecurityException(RuntimeException ex) {
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<ApiError> handleAccessDenied(AccessDeniedException ex, HttpServletRequest request) {
+        // Do not leak internal entity or ownership details (e.g. "Ticket 5 belongs to another user")
+        String message = "You do not have permission to access this resource";
+        if (ex.getMessage() != null && ex.getMessage().contains("Staff administrator accounts must sign in with email and password")) {
+            message = ex.getMessage();
+        }
+        return build(HttpStatus.FORBIDDEN, message, request);
+    }
+
+    @ExceptionHandler(AuthenticationException.class)
+    public void rethrowAuthenticationException(AuthenticationException ex) {
         throw ex;
     }
 

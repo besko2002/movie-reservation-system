@@ -3,12 +3,15 @@ package com.example.moviereservation.tickets;
 import com.example.moviereservation.common.ConflictException;
 import com.example.moviereservation.common.PageResponse;
 import com.example.moviereservation.common.ResourceNotFoundException;
+import com.example.moviereservation.common.ServiceUnavailableException;
 import com.example.moviereservation.movies.ScheduleDto;
 import com.example.moviereservation.movies.ScheduleService;
 import com.example.moviereservation.seatreservation.SeatReservationDto;
 import com.example.moviereservation.seatreservation.SeatReservationService;
 import com.example.moviereservation.theaters.SeatDto;
 import com.example.moviereservation.theaters.TheaterService;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -17,11 +20,14 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Currency;
@@ -29,7 +35,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Public API of the tickets module: checkout, the webhook state machine, "my tickets" and
@@ -80,7 +88,7 @@ import java.util.Optional;
  * A redelivered event therefore finds the ticket already in its target state and does nothing,
  * which is exactly what Stripe's at-least-once delivery needs. No separate "processed events"
  * table is required because each event type has one target state and that state is idempotent.
- * Refunds additionally use a stable per-ticket idempotency key, so a redelivery after a database
+ * Refunds additionally use a stable per-payment idempotency key, so a redelivery after a database
  * failure asks Stripe for the same refund instead of creating a second one.
  *
  * <h2>Module boundaries</h2>
@@ -98,31 +106,40 @@ public class TicketService {
 
     private final TicketRepository ticketRepository;
     private final TicketRefundRepository refundRepository;
+    private final CheckoutAttemptRepository checkoutAttemptRepository;
     private final SeatReservationService seatReservationService;
     private final ScheduleService scheduleService;
     private final TheaterService theaterService;
     private final PaymentGateway paymentGateway;
     private final TicketCheckoutWindow checkoutWindow;
+    private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
 
     private final String currency;
     private final int cancellationCutoffHours;
 
     public TicketService(TicketRepository ticketRepository,
                          TicketRefundRepository refundRepository,
+                         CheckoutAttemptRepository checkoutAttemptRepository,
                          SeatReservationService seatReservationService,
                          ScheduleService scheduleService,
                          TheaterService theaterService,
                          PaymentGateway paymentGateway,
                          TicketCheckoutWindow checkoutWindow,
+                         ObjectMapper objectMapper,
+                         PlatformTransactionManager transactionManager,
                          @Value("${app.stripe.currency}") String currency,
                          @Value("${app.ticket.cancellation-cutoff-hours}") int cancellationCutoffHours) {
         this.ticketRepository = ticketRepository;
         this.refundRepository = refundRepository;
+        this.checkoutAttemptRepository = checkoutAttemptRepository;
         this.seatReservationService = seatReservationService;
         this.scheduleService = scheduleService;
         this.theaterService = theaterService;
         this.paymentGateway = paymentGateway;
         this.checkoutWindow = checkoutWindow;
+        this.objectMapper = objectMapper;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.currency = currency.toLowerCase();
         this.cancellationCutoffHours = cancellationCutoffHours;
     }
@@ -156,8 +173,119 @@ public class TicketService {
      * @throws com.example.moviereservation.common.ServiceUnavailableException when no payment
      *                                   provider is configured or it cannot be reached
      */
-    @Transactional
     public TicketCheckoutResult checkout(Long userId, CreateTicketRequest request) {
+        if (!paymentGateway.isEnabled()) {
+            throw new ServiceUnavailableException(
+                    "Online payment is not configured on this server; ticket checkout and refunds are unavailable");
+        }
+
+        // Phase 1: short transaction. It validates, takes the booking lock, creates the ticket and
+        // its seat holds, and persists the provider request + idempotency key. No network call here.
+        CheckoutPlan plan = Objects.requireNonNull(transactionTemplate.execute(
+                status -> prepareCheckout(userId, request)));
+
+        // The old page of a stale pending ticket is expired only after that transaction committed.
+        if (plan.sessionToExpire() != null) {
+            expireQuietly(plan.sessionToExpire());
+        }
+
+        // Phase 2: the provider call runs with no database transaction and no booking lock held.
+        // The persisted attempt key makes a retry return the same session instead of a second page.
+        PaymentSessionDto session;
+        try {
+            session = openCheckout(plan);
+        } catch (PaymentGateway.CheckoutExpiryRejected rejected) {
+            CheckoutPlan rejectedPlan = plan;
+            plan = Objects.requireNonNull(transactionTemplate.execute(
+                    status -> renewRejectedCheckout(rejectedPlan)));
+            session = openCheckout(plan);
+        }
+
+        // Phase 3: short transaction. Store the session id only if the ticket is still pending; a
+        // cancellation or webhook that won the race is never overwritten.
+        CheckoutPlan completedPlan = plan;
+        String sessionId = session.sessionId();
+        CheckoutFinalization finalization = Objects.requireNonNull(transactionTemplate.execute(
+                status -> finalizeCheckout(completedPlan, sessionId)));
+
+        if (!finalization.finalized()) {
+            if (finalization.expireSession() && session.sessionId() != null) {
+                expireQuietly(session.sessionId());
+            }
+            if (finalization.status() == null) {
+                throw new ResourceNotFoundException("Ticket", plan.ticketId());
+            }
+            throw new ConflictException(
+                    "Ticket %d is already %s; checkout is no longer pending"
+                            .formatted(plan.ticketId(), finalization.status()));
+        }
+
+        // A fresh checkout answers with the expiry this server put on the holds and the page. A
+        // repeated checkout answers with what the provider reports, exactly as before.
+        OffsetDateTime expiresAt = plan.created() ? plan.requestedExpiresAt() : session.expiresAt();
+        log.info("{} ticket {} for user {} ({} seat(s) of schedule {}, total {} {}, payable until {})",
+                plan.created() ? "Created" : "Reused", plan.ticketId(), userId,
+                plan.providerRequest() == null ? 0 : plan.providerRequest().lineItems().size(),
+                plan.providerRequest() == null ? null : plan.providerRequest().scheduleId(),
+                plan.totalPrice(), plan.currency(), format(expiresAt));
+        return new TicketCheckoutResult(
+                new TicketCheckoutDto(plan.ticketId(), TicketStatus.PENDING_PAYMENT, plan.totalPrice(),
+                        plan.currency(), session.checkoutUrl(), expiresAt),
+                plan.created());
+    }
+
+    private PaymentSessionDto openCheckout(CheckoutPlan plan) {
+        if (plan.knownSessionId() != null) {
+            return paymentGateway.retrieveCheckoutSession(plan.knownSessionId());
+        }
+        return paymentGateway.createCheckoutSession(plan.providerRequest(), plan.idempotencyKey());
+    }
+
+    private CheckoutPlan renewRejectedCheckout(CheckoutPlan rejected) {
+        CheckoutSessionRequest previous = rejected.providerRequest();
+        ticketRepository.lockCheckoutPair(checkoutLockKey(previous.userId(), previous.scheduleId()));
+        Ticket ticket = ticketRepository.findByIdForUpdate(rejected.ticketId())
+                .filter(candidate -> candidate.getStatus() == TicketStatus.PENDING_PAYMENT)
+                .orElseThrow(() -> new ConflictException("This checkout is no longer pending"));
+
+        CheckoutAttempt latest = checkoutAttemptRepository
+                .findFirstByTicketIdOrderByIdDesc(ticket.getId()).orElseThrow();
+        if (!Objects.equals(latest.getId(), rejected.attemptId())
+                || sessionIdOf(ticket, latest) != null) {
+            // Another retry already renewed or finalized the attempt.
+            return existingCheckoutPlan(ticket, latest);
+        }
+
+        if (!scheduleService.getStartTime(previous.scheduleId()).isAfter(OffsetDateTime.now())) {
+            throw new ConflictException("This showtime has already started");
+        }
+        OffsetDateTime expiry = checkoutWindow.expiryFrom(OffsetDateTime.now())
+                .withOffsetSameInstant(ZoneOffset.UTC);
+        List<Long> seats = seatReservationService.listLiveHeldSeatsOfTicket(ticket.getId())
+                .stream().map(SeatReservationDto::id).toList();
+        if (seats.size() != previous.lineItems().size()) {
+            throw new ConflictException("The checkout no longer has all of its seat holds");
+        }
+        seatReservationService.attachHeldSeatsToTicket(previous.userId(), previous.scheduleId(),
+                seats, ticket.getId(), expiry);
+
+        latest.markAbandoned();
+        CheckoutSessionRequest providerRequest = new CheckoutSessionRequest(
+                previous.ticketId(), previous.userId(), previous.scheduleId(), previous.movieTitle(),
+                previous.totalPrice(), previous.lineItems(), expiry);
+        CheckoutAttempt replacement = checkoutAttemptRepository.saveAndFlush(new CheckoutAttempt(
+                ticket.getId(), newCheckoutKey(ticket.getId()), serialize(providerRequest)));
+        return new CheckoutPlan(ticket.getId(), ticket.getTotalPrice(), ticket.getCurrency(),
+                replacement.getId(), replacement.getIdempotencyKey(), providerRequest, null,
+                expiry, rejected.created(), null);
+    }
+
+    /**
+     * First short transaction of a checkout. Everything written here is committed before the
+     * provider is contacted, so a timeout leaves a retryable ticket instead of a rolled-back request
+     * whose payment page may already exist at the provider.
+     */
+    private CheckoutPlan prepareCheckout(Long userId, CreateTicketRequest request) {
         Long scheduleId = request.scheduleId();
         if (!scheduleService.scheduleExists(scheduleId)) {
             throw new ResourceNotFoundException("Schedule", scheduleId);
@@ -168,8 +296,8 @@ public class TicketService {
                     "Schedule %d already started at %s; tickets cannot be bought for it anymore"
                             .formatted(scheduleId, format(startTime)));
         }
-        // Serializes the check-then-create below for this buyer and showtime. Without it, two
-        // simultaneous requests can both see "no pending ticket" and create two payable sessions.
+        // Serializes the check-then-create below for this buyer and showtime. The lock lives only
+        // for this short transaction, never across the provider call.
         ticketRepository.lockCheckoutPair(checkoutLockKey(userId, scheduleId));
 
         List<SeatReservationDto> held = seatReservationService.getHeldSeatsForUser(userId, scheduleId);
@@ -179,58 +307,183 @@ public class TicketService {
                             + "before checking out").formatted(scheduleId));
         }
 
-        // Idempotency: one pending checkout per (user, schedule) - hand the existing one back.
         Optional<Ticket> pending = ticketRepository.findFirstByUserIdAndScheduleIdAndStatusOrderByIdDesc(
                 userId, scheduleId, TicketStatus.PENDING_PAYMENT);
         if (pending.isPresent()) {
-            // Holds that are not attached to the pending ticket would not be covered by its payment.
-            boolean extraHolds = held.stream().anyMatch(reservation -> reservation.ticketId() == null);
-            if (extraHolds) {
-                throw new ConflictException(
-                        ("A checkout is already pending for schedule %d (ticket %d) and does not cover the seats you "
-                                + "held since; pay or cancel ticket %d first")
-                                .formatted(scheduleId, pending.get().getId(), pending.get().getId()));
+            // Like every other transition, lock the row first and re-check its status: a webhook for
+            // this ticket may have changed it while we waited, and must not be overwritten.
+            Ticket pendingTicket = ticketRepository.findByIdForUpdate(pending.get().getId())
+                    .filter(locked -> locked.getStatus() == TicketStatus.PENDING_PAYMENT)
+                    .orElse(null);
+            if (pendingTicket != null) {
+                CheckoutAttempt attempt = checkoutAttemptRepository
+                        .findFirstByTicketIdOrderByIdDesc(pendingTicket.getId())
+                        .orElse(null);
+                List<SeatReservationDto> liveTicketHolds =
+                        seatReservationService.listLiveHeldSeatsOfTicket(pendingTicket.getId());
+                boolean noPaymentRecord = attempt == null && pendingTicket.getStripeSessionId() == null;
+
+                if (liveTicketHolds.isEmpty() || noPaymentRecord) {
+                    // The holds attached to this pending ticket are gone, or a crashed old checkout
+                    // never recorded a payment page. Expire it and let this request create a new one.
+                    String staleSessionId = sessionIdOf(pendingTicket, attempt);
+                    pendingTicket.markExpired(OffsetDateTime.now());
+                    if (attempt != null) {
+                        attempt.markAbandoned();
+                    }
+                    seatReservationService.releaseSeatsOfTicket(pendingTicket.getId());
+                    ticketRepository.flush();
+                    return createCheckoutPlan(userId, scheduleId, held, staleSessionId);
+                }
+
+                // Holds that are not attached to the pending ticket would not be covered by its payment.
+                boolean extraHolds = held.stream().anyMatch(reservation -> reservation.ticketId() == null);
+                if (extraHolds) {
+                    throw new ConflictException(
+                            ("A checkout is already pending for schedule %d (ticket %d) and does not cover the seats you "
+                                    + "held since; pay or cancel ticket %d first")
+                                    .formatted(scheduleId, pendingTicket.getId(), pendingTicket.getId()));
+                }
+                return existingCheckoutPlan(pendingTicket, attempt);
             }
-            return new TicketCheckoutResult(existingCheckout(pending.get()), false);
         }
 
+        return createCheckoutPlan(userId, scheduleId, held, null);
+    }
+
+    private CheckoutPlan createCheckoutPlan(Long userId, Long scheduleId,
+                                            List<SeatReservationDto> held,
+                                            String sessionToExpire) {
         BigDecimal total = seatReservationService.totalPriceOf(held);
         Ticket ticket = ticketRepository.saveAndFlush(new Ticket(userId, scheduleId, total, currency));
 
         // Bind exactly the priced holds to this ticket and align their expiry with the payment page.
-        OffsetDateTime expiresAt = checkoutWindow.expiryFrom(OffsetDateTime.now());
+        // Normalize to UTC so the value stored in the attempt payload and the value sent on a retry
+        // are byte-for-byte the same instant (OffsetDateTime.equals also compares the offset).
+        OffsetDateTime expiresAt = checkoutWindow.expiryFrom(OffsetDateTime.now())
+                .withOffsetSameInstant(ZoneOffset.UTC);
         seatReservationService.attachHeldSeatsToTicket(userId, scheduleId,
                 held.stream().map(SeatReservationDto::id).toList(), ticket.getId(), expiresAt);
 
         ScheduleDto schedule = scheduleService.getScheduleById(scheduleId);
         Map<Long, SeatDto> seats = seatsOfSchedule(scheduleId);
-        PaymentSessionDto session = paymentGateway.createCheckoutSession(new CheckoutSessionRequest(
+        CheckoutSessionRequest providerRequest = new CheckoutSessionRequest(
                 ticket.getId(), userId, scheduleId, schedule.movie().title(), total,
-                lineItems(held, seats, schedule), expiresAt));
+                lineItems(held, seats, schedule), expiresAt);
 
-        ticket.setStripeSessionId(session.sessionId());
-        ticketRepository.flush();
-        log.info("Created ticket {} for user {} ({} seat(s) of schedule {}, total {} {}, payable until {})",
-                ticket.getId(), userId, held.size(), scheduleId, total, currency, format(expiresAt));
-        return new TicketCheckoutResult(
-                // expiresAt is the instant this server put on both the seat holds and the payment
-                // page, not whatever the provider echoes back: the client is told exactly how long
-                // its seats are safe.
-                new TicketCheckoutDto(ticket.getId(), ticket.getStatus(), total, currency,
-                        session.checkoutUrl(), expiresAt),
-                true);
+        // Persist before the provider call: a retry must send exactly these parameters with exactly
+        // this idempotency key, even if prices, titles or seat rows changed in the meantime.
+        CheckoutAttempt attempt = checkoutAttemptRepository.saveAndFlush(new CheckoutAttempt(
+                ticket.getId(), newCheckoutKey(ticket.getId()), serialize(providerRequest)));
+
+        return new CheckoutPlan(ticket.getId(), total, currency, attempt.getId(),
+                attempt.getIdempotencyKey(), providerRequest, null, expiresAt, true, sessionToExpire);
+    }
+
+    private CheckoutPlan existingCheckoutPlan(Ticket ticket, CheckoutAttempt attempt) {
+        CheckoutSessionRequest providerRequest = attempt == null
+                ? null
+                : deserialize(attempt.getRequestPayload());
+        String knownSessionId = sessionIdOf(ticket, attempt);
+        return new CheckoutPlan(ticket.getId(), ticket.getTotalPrice(), ticket.getCurrency(),
+                attempt == null ? null : attempt.getId(),
+                attempt == null ? null : attempt.getIdempotencyKey(),
+                providerRequest, knownSessionId,
+                providerRequest == null ? null : providerRequest.expiresAt(),
+                false, null);
+    }
+
+    private String sessionIdOf(Ticket ticket, CheckoutAttempt attempt) {
+        if (attempt != null && attempt.getProviderSessionId() != null) {
+            return attempt.getProviderSessionId();
+        }
+        return ticket.getStripeSessionId();
     }
 
     /**
-     * Re-describes the payment page of a ticket that is already waiting for its payment. The
-     * session's URL and expiry are not stored, so the gateway is asked for them again.
+     * Third short transaction of a checkout. Locks the ticket row and stores the provider session
+     * only while the ticket is still {@code PENDING_PAYMENT}.
      */
-    private TicketCheckoutDto existingCheckout(Ticket ticket) {
-        log.info("Checkout repeated for schedule {}: returning the existing pending ticket {} of user {}",
-                ticket.getScheduleId(), ticket.getId(), ticket.getUserId());
-        PaymentSessionDto session = paymentGateway.retrieveCheckoutSession(ticket.getStripeSessionId());
-        return new TicketCheckoutDto(ticket.getId(), ticket.getStatus(), ticket.getTotalPrice(),
-                ticket.getCurrency(), session.checkoutUrl(), session.expiresAt());
+    private CheckoutFinalization finalizeCheckout(CheckoutPlan plan, String sessionId) {
+        Ticket ticket = ticketRepository.findByIdForUpdate(plan.ticketId()).orElse(null);
+        if (ticket == null) {
+            return new CheckoutFinalization(false, null, plan.knownSessionId() == null);
+        }
+        if (ticket.getStatus() != TicketStatus.PENDING_PAYMENT) {
+            markAttemptAbandoned(plan.attemptId());
+            boolean expireNewSession = plan.knownSessionId() == null
+                    && ticket.getStatus() != TicketStatus.PAID;
+            return new CheckoutFinalization(false, ticket.getStatus(), expireNewSession);
+        }
+
+        String currentSessionId = ticket.getStripeSessionId();
+        if (currentSessionId == null) {
+            ticket.setStripeSessionId(sessionId);
+        } else if (!currentSessionId.equals(sessionId)) {
+            // Another attempt somehow produced a different page for this ticket. Never overwrite the
+            // session the webhook is already bound to; drop the new one instead.
+            log.error("Checkout for ticket {} produced session {} but the ticket already uses {}; "
+                            + "the new session will be expired",
+                    ticket.getId(), sessionId, currentSessionId);
+            markAttemptAbandoned(plan.attemptId());
+            return new CheckoutFinalization(false, ticket.getStatus(), plan.knownSessionId() == null);
+        }
+
+        if (plan.attemptId() != null) {
+            checkoutAttemptRepository.findByIdForUpdate(plan.attemptId())
+                    .ifPresent(attempt -> attempt.markSucceeded(sessionId));
+        }
+        ticketRepository.flush();
+        return new CheckoutFinalization(true, ticket.getStatus(), false);
+    }
+
+    private void markAttemptAbandoned(Long attemptId) {
+        if (attemptId == null) {
+            return;
+        }
+        checkoutAttemptRepository.findByIdForUpdate(attemptId).ifPresent(CheckoutAttempt::markAbandoned);
+    }
+
+    private String serialize(CheckoutSessionRequest request) {
+        try {
+            return objectMapper.writeValueAsString(request);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Could not persist the checkout request", ex);
+        }
+    }
+
+    private CheckoutSessionRequest deserialize(String payload) {
+        try {
+            return objectMapper.readValue(payload, CheckoutSessionRequest.class);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Could not read the persisted checkout request", ex);
+        }
+    }
+
+    /** Stable per persisted attempt; the ticket id keeps logs readable, the UUID keeps it unique. */
+    private static String newCheckoutKey(Long ticketId) {
+        return "checkout-%d-%s".formatted(ticketId, UUID.randomUUID());
+    }
+
+    private record CheckoutPlan(
+            Long ticketId,
+            BigDecimal totalPrice,
+            String currency,
+            Long attemptId,
+            String idempotencyKey,
+            CheckoutSessionRequest providerRequest,
+            String knownSessionId,
+            OffsetDateTime requestedExpiresAt,
+            boolean created,
+            String sessionToExpire
+    ) {
+    }
+
+    private record CheckoutFinalization(
+            boolean finalized,
+            TicketStatus status,
+            boolean expireSession
+    ) {
     }
 
     // --- reads ---------------------------------------------------------------------------------
@@ -312,7 +565,8 @@ public class TicketService {
                 }
                 BigDecimal remaining = ticket.getTotalPrice().subtract(refundedSoFar(ticketId));
                 RefundDto refund = remaining.signum() > 0
-                        ? paymentGateway.refund(ticket.getStripePaymentIntentId(), remaining, refundKey(ticketId))
+                        ? paymentGateway.refund(ticket.getStripePaymentIntentId(), remaining,
+                                refundKey(ticket.getStripePaymentIntentId(), remaining))
                         : null;
                 recordRefund(ticket, remaining, now);
                 ticket.markRefunded(now);
@@ -505,11 +759,11 @@ public class TicketService {
                         ? fromMinorUnits(event.amountTotal(), event.currency())
                         : ticket.getTotalPrice();
 
-        // The key is stable per ticket: if Stripe succeeded but this transaction rolled back, the
-        // redelivered event asks for the same refund and Stripe returns the original one instead of
-        // moving the money a second time.
+        // The key is stable per payment and amount: if Stripe succeeded but this transaction rolled
+        // back, the redelivered event asks for the same refund and Stripe returns the original one
+        // instead of moving the money a second time.
         RefundDto refund = paymentGateway.refund(paymentIntentId, refundAmount,
-                refundKey(ticket.getId()));
+                refundKey(paymentIntentId, refundAmount));
         ticket.setStripePaymentIntentId(paymentIntentId);
         if (ticket.getStripeSessionId() == null && event.sessionId() != null) {
             ticket.setStripeSessionId(event.sessionId());
@@ -677,9 +931,17 @@ public class TicketService {
         return (userId << 32) ^ scheduleId;
     }
 
-    /** Stable idempotency key for every refund attempt of one ticket. */
-    private static String refundKey(Long ticketId) {
-        return "ticket-%d-refund".formatted(ticketId);
+    /**
+     * Idempotency key for one refund request, stable across retries of the same refund.
+     *
+     * <p>It is derived from the Stripe payment intent (globally unique within the Stripe account)
+     * and the amount, never from the local ticket id. Ticket ids restart in every database, so a
+     * ticket-based key collides with an earlier, different refund whenever a database is reset or
+     * restored, or several environments share one Stripe account; Stripe then refuses the refund.
+     * Including the amount keeps two genuinely different refunds of one payment apart.
+     */
+    static String refundKey(String paymentIntentId, BigDecimal amount) {
+        return "refund-%s-%s".formatted(paymentIntentId, amount.stripTrailingZeros().toPlainString());
     }
 
     private void expireCheckoutSessionQuietly(Ticket ticket) {
@@ -694,6 +956,19 @@ public class TicketService {
             log.warn("Ticket {} was cancelled but its Checkout Session {} could not be expired; "
                             + "a late payment will be refunded by the webhook",
                     ticket.getId(), ticket.getStripeSessionId(), ex);
+        }
+    }
+
+    /** Best-effort expiry used after a checkout transaction has committed. */
+    private void expireQuietly(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        try {
+            paymentGateway.expireCheckoutSession(sessionId);
+        } catch (RuntimeException ex) {
+            log.warn("Checkout Session {} could not be expired; a late payment will be refunded by the webhook",
+                    sessionId, ex);
         }
     }
 
