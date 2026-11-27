@@ -20,6 +20,21 @@ public class SecurityConfig {
 
     /** Endpoints reachable without a token. */
     private static final String[] PUBLIC_GET_PATHS = {
+            "/",
+            "/login",
+            "/register",
+            "/forgot-password",
+            "/reset-password",
+            "/admin",
+            "/admin/**",
+            "/tickets",
+            "/movie/**",
+            "/book/**",
+            "/posters/**",
+            "/assets/**",
+            "/favicon.ico",
+            "/index.html",
+            "/api/auth/config",
             "/api/movies/**",
             "/api/genres/**",
             "/api/theaters/**",
@@ -29,6 +44,9 @@ public class SecurityConfig {
     private static final String[] PUBLIC_PATHS = {
             "/api/auth/login",
             "/api/auth/register",
+            "/api/auth/google",
+            "/api/auth/forgot-password",
+            "/api/auth/reset-password",
             "/payment/success",
             "/payment/cancel",
             "/actuator/health",
@@ -69,6 +87,21 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/payments/stripe/webhook").permitAll()
                         .requestMatchers(HttpMethod.GET, PUBLIC_GET_PATHS).permitAll()
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                        // Allow frontend SPA and static assets to be served on non-API/non-actuator GET/HEAD requests (e.g. /foo, /assets/...)
+                        .requestMatchers(request -> {
+                            String method = request.getMethod();
+                            if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+                                return false;
+                            }
+                            String uri = request.getRequestURI();
+                            if (uri.equals("/api") || uri.startsWith("/api/")) {
+                                return false;
+                            }
+                            if (uri.equals("/actuator") || uri.startsWith("/actuator/")) {
+                                return false;
+                            }
+                            return true;
+                        }).permitAll()
                         .anyRequest().authenticated())
                 .exceptionHandling(handling -> handling
                         .authenticationEntryPoint(authenticationEntryPoint)

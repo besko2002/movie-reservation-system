@@ -1,0 +1,21 @@
+services:
+  postgres:
+    environment:
+      POSTGRES_USER: ${DB_USERNAME:-movie}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set a non-demo database password}
+    ports: !reset []
+
+  app:
+    env_file: !reset []
+    environment:
+      SPRING_PROFILES_ACTIVE: prod,staging
+      DB_PASSWORD: ${DB_PASSWORD:?set a non-demo database password}
+      JWT_SECRET: ${JWT_SECRET:?set a strong JWT secret}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?set a staging administrator email}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set a non-demo administrator password}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:?set the exact TLS proxy peer address regex}
+      APP_BASE_URL: ${APP_BASE_URL:?set the public staging HTTPS URL}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:?set the Stripe test secret key}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:?set the Stripe staging webhook secret}
+    ports: !override
+      - "127.0.0.1:${MOVIE_STAGING_PORT:-18093}:8080"

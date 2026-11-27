@@ -64,20 +64,50 @@ public class AuthRateLimiter {
         increment("register:" + ip, registrations, true);
     }
 
+    public void googleAuth(String ip) {
+        increment("google:" + ip, 30, true);
+    }
+
+    public void forgotPassword(String ip, String email) {
+        increment("forgot-ip:" + ip, 15, this.windowMillis, true);
+        if (email != null && !email.isBlank()) {
+            // Per-email limit: at most 3 requests per 15 minutes to prevent spamming victim's mailbox
+            increment("forgot-email:" + normalise(email), 3, Duration.ofMinutes(15).toMillis(), true);
+        }
+    }
+
+    public void resetPassword(String ip) {
+        increment("reset:" + ip, 10, this.windowMillis, true);
+    }
+
     private void increment(String key, int limit, boolean rejectBeforeIncrement) {
+        increment(key, limit, this.windowMillis, rejectBeforeIncrement);
+    }
+
+    private void increment(String key, int limit, long customWindowMillis, boolean rejectBeforeIncrement) {
         long now = clock.millis();
         Window state = windows.compute(key, (unused, old) -> {
-            if (old == null || old.startedAt + windowMillis <= now) {
+            if (old == null || old.startedAt + customWindowMillis <= now) {
                 return new Window(now, 1);
             }
             return new Window(old.startedAt, Math.min(old.count + 1, limit + 1));
         });
         if (rejectBeforeIncrement && state.count > limit) {
-            throw new TooManyRequestsException("Too many registration attempts; try again later");
+            String message;
+            if (key.startsWith("google:")) {
+                message = "Too many Google sign-in attempts; try again later";
+            } else if (key.startsWith("forgot-")) {
+                message = "Too many password reset requests; try again later";
+            } else if (key.startsWith("reset:")) {
+                message = "Too many password reset attempts; try again later";
+            } else {
+                message = "Too many registration attempts; try again later";
+            }
+            throw new TooManyRequestsException(message);
         }
         // Expired keys are pruned periodically so arbitrary email probes cannot grow this map forever.
         if (requests.incrementAndGet() % 128 == 0) {
-            windows.entrySet().removeIf(entry -> entry.getValue().startedAt + windowMillis <= now);
+            windows.entrySet().removeIf(entry -> entry.getValue().startedAt + Math.max(windowMillis, Duration.ofMinutes(15).toMillis()) <= now);
         }
     }
 
