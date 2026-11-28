@@ -53,19 +53,24 @@ JUnit 5 / Mockito / Testcontainers · Docker & Docker Compose.
 
 ### Native macOS (no Docker at runtime)
 
-See [the shared native setup guide](https://github.com/besko2002/projects/blob/ae475d9bad311088c5630f49c217e59ea7899ac4/NATIVE.md). It uses Java 21 and a native
-PostgreSQL 16 database. From a checkout of the legacy projects repository, use:
+Install JDK 21, PostgreSQL 16, and Node.js. In your local PostgreSQL server,
+create a `movie_reservation` database owned by a dedicated application role.
+Copy `.env.example` to `.env` and update `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`,
+`JWT_SECRET`, and the bootstrap administrator credentials. Leave the Stripe
+keys empty for a local run without payments. Before sourcing the file, quote values
+that contain spaces, such as `ADMIN_NAME='System Admin'`.
+
+From this repository's root, start the backend:
 
 ```bash
-python3 scripts/native.py start movies
-python3 scripts/native.py stop movies
+set -a
+. ./.env
+set +a
+SERVER_ADDRESS=127.0.0.1 SERVER_PORT=8093 APP_BASE_URL=http://localhost:5177 ./mvnw spring-boot:run
 ```
 
-- **CineBook UI**: <http://localhost:5177>
-- **Native Swagger**: <http://localhost:8093/swagger-ui.html>
-- **Native API Port**: **8093** (avoids conflicting with the microservices gateway at 8080)
-- Private settings are stored in `../.native/config/movies.json` outside the Git repo;
-  Stripe still requires your own test keys for real payments.
+In a second terminal, run `cd frontend && npm ci && npm run dev`. Open the
+[CineBook UI](http://localhost:5177) or [Swagger UI](http://localhost:8093/swagger-ui.html).
 
 ### CineBook customer frontend (`frontend/`)
 
@@ -448,8 +453,11 @@ JAVA_HOME=$(/usr/libexec/java_home -v 21) ./mvnw clean verify
 
 Unit tests plus `@SpringBootTest` integration tests that start a **real PostgreSQL 16 via
 Testcontainers** — Docker must be running. Without Docker, run the same suite against throwaway
-databases on the native PostgreSQL server: `python3 scripts/native.py test movies` from the
-legacy projects checkout (see [NATIVE.md](https://github.com/besko2002/projects/blob/ae475d9bad311088c5630f49c217e59ea7899ac4/NATIVE.md)). No test ever calls Stripe over the network: every payment
+databases on a PostgreSQL server. Set `MOVIE_TEST_DB_URL` to a maintenance database
+such as `jdbc:postgresql://127.0.0.1:5432/postgres`. Set `MOVIE_TEST_DB_USERNAME`
+and `MOVIE_TEST_DB_PASSWORD` to credentials for a dedicated test role with
+`CREATEDB`, then run `./mvnw clean verify`. Tests create and clean up their own
+databases. No test ever calls Stripe over the network: every payment
 goes through the `PaymentGateway` port, which is stubbed in tests. The suite covers the late-payment
 refund, concurrent checkout, unpaid and async payment events, amount and session mismatches, partial
 refunds, the per-user seat cap and the production-secret guard.
