@@ -10,6 +10,12 @@ Checkout, and cancel with a full refund before the show.
 - **Swagger UI**: <http://localhost:8093/swagger-ui.html> (or <http://localhost:8080/swagger-ui.html> in Docker)
 - **Actuator Health**: <http://localhost:8093/actuator/health>
 
+| Pick a showtime | Hold seats (timed) |
+|---|---|
+| ![Showtimes](docs/screenshots/frontend/2-movie-showtimes.png) | ![Seat selection](docs/screenshots/frontend/3-seat-selection.png) |
+| **Paid through Stripe** | **My tickets (cancel & refund)** |
+| ![Booking confirmed](docs/screenshots/frontend/4-payment-success.png) | ![My tickets](docs/screenshots/frontend/5-my-tickets.png) |
+
 ## Overview & architecture
 
 **Modular monolith**: one Spring Boot application and one PostgreSQL database, split into modules
