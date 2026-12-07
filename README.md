@@ -18,6 +18,8 @@ Checkout, and cancel with a full refund before the show.
 
 ## Overview & architecture
 
+See [architecture notes](docs/architecture.md) for module boundaries, the booking flow, and database guarantees.
+
 **Modular monolith**: one Spring Boot application and one PostgreSQL database, split into modules
 that each own their tables, entities and repositories. A module never touches another module's
 repository — it calls that module's public service.
@@ -44,7 +46,7 @@ repository — it calls that module's public service.
 ## Tech stack
 
 Java 21 · Spring Boot 3.5.16 (Web, Data JPA, Validation, Security, Actuator) · Maven (wrapper) ·
-PostgreSQL 16 · Flyway · jjwt 0.12 (HS256) · stripe-java 29 · springdoc-openapi 2.9 (Swagger UI) ·
+PostgreSQL 16 · Flyway · jjwt 0.12 (HS256) · stripe-java 34.2.0 · springdoc-openapi 2.9 (Swagger UI) ·
 JUnit 5 / Mockito / Testcontainers · Docker & Docker Compose.
 
 ## Prerequisites
@@ -177,7 +179,7 @@ Every setting is an environment variable (`src/main/resources/application.yml` h
 | `ADMIN_EMAIL` | `admin@cinema.local` | Seeded administrator's email (created at startup when absent). |
 | `ADMIN_PASSWORD` | `Admin@12345` | Seeded administrator's password. |
 | `ADMIN_NAME` | `System Admin` | Seeded administrator's display name. |
-| `STRIPE_SECRET_KEY` | *(empty)* | Stripe API key (`sk_test_…`). Empty ⇒ payments disabled: endpoints that need a provider answer `503`. |
+| `STRIPE_SECRET_KEY` | *(empty)* | Stripe API key (`sk_test_...`). Empty ⇒ payments disabled: endpoints that need a provider answer `503`. |
 | `STRIPE_WEBHOOK_SECRET` | *(empty)* | Webhook signing secret (`whsec_…`); the raw body is verified with HMAC-SHA256. |
 | `STRIPE_CURRENCY` | `usd` | ISO 4217 currency of every Checkout Session and refund. |
 | `TICKET_CANCELLATION_CUTOFF_HOURS` | `2` | A PAID ticket can be cancelled (full refund) only until this many hours before the showtime. |
@@ -428,7 +430,7 @@ Two layers, and the decisive one is in the database:
 
 ## Stripe setup (test mode)
 
-1. Create a Stripe account and copy the **test** secret key (`sk_test_…`) from the dashboard.
+1. Create a Stripe account and copy the **test** secret key (`sk_test_...`) from the dashboard.
 2. Start the webhook listener — it prints the signing secret (`whsec_…`):
 
    ```bash
@@ -463,8 +465,10 @@ databases on a PostgreSQL server. Set `MOVIE_TEST_DB_URL` to a maintenance datab
 such as `jdbc:postgresql://127.0.0.1:5432/postgres`. Set `MOVIE_TEST_DB_USERNAME`
 and `MOVIE_TEST_DB_PASSWORD` to credentials for a dedicated test role with
 `CREATEDB`, then run `./mvnw clean verify`. Tests create and clean up their own
-databases. No test ever calls Stripe over the network: every payment
-goes through the `PaymentGateway` port, which is stubbed in tests. The suite covers the late-payment
+databases. Tests never call Stripe servers: payment integration tests use the
+`PaymentGateway` port with a fake provider, while `StripePaymentGatewayContractTest`
+exercises stripe-java 34.2.0 against a local HTTP stub to check SDK request and response
+compatibility. The suite covers the late-payment
 refund, concurrent checkout, unpaid and async payment events, amount and session mismatches, partial
 refunds, the per-user seat cap and the production-secret guard.
 
@@ -476,7 +480,7 @@ movie-reservation-system/
 ├── .dockerignore
 ├── docker-compose.yml          # postgres (always) + app (profile "app")
 ├── .env.example                # every environment variable with a safe placeholder
-├── PLAN.md                     # architecture, schema and phase plan
+├── docs/architecture.md        # module boundaries, booking flow, and database guarantees
 ├── README.md
 ├── mvnw, mvnw.cmd, .mvn/       # Maven wrapper
 ├── pom.xml
