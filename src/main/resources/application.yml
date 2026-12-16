@@ -32,6 +32,10 @@ app:
     login-failures: ${AUTH_LOGIN_FAILURES:5}
     registrations-per-ip: ${AUTH_REGISTRATIONS_PER_IP:120}
     rate-window-seconds: ${AUTH_RATE_WINDOW_SECONDS:60}
+    seat-holds-per-user: ${BOOKING_SEAT_HOLDS_PER_USER:30}
+    seat-holds-per-ip: ${BOOKING_SEAT_HOLDS_PER_IP:300}
+    checkouts-per-user: ${BOOKING_CHECKOUTS_PER_USER:20}
+    checkouts-per-ip: ${BOOKING_CHECKOUTS_PER_IP:300}
   jwt:
     # Dev-only default; always override JWT_SECRET outside local development.
     # HS256 needs at least 32 bytes - the application fails to start with a shorter secret.
@@ -76,6 +80,12 @@ app:
     # application refuses to start with a value outside that range; the default is 35, not 30,
     # because the request reaches Stripe a moment after this server computes "now + minutes".
     checkout-minutes: ${TICKET_CHECKOUT_MINUTES:35}
+    # Optional dedicated secret for HMAC-SHA256 signed QR ticket passes; when blank, a domain-separated
+    # key is derived from app.jwt.secret via SHA-256.
+    pass-secret: ${TICKET_PASS_SECRET:}
+  sse:
+    timeout-ms: ${SSE_TIMEOUT_MS:300000}
+    heartbeat-ms: ${SSE_HEARTBEAT_MS:25000}
   admin:
     email: ${ADMIN_EMAIL:admin@cinema.local}
     password: ${ADMIN_PASSWORD:Admin@12345}
@@ -91,7 +101,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,metrics
   endpoint:
     health:
       show-details: never

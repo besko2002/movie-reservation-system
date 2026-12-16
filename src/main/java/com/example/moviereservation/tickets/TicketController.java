@@ -3,12 +3,15 @@ package com.example.moviereservation.tickets;
 import com.example.moviereservation.common.ApiError;
 import com.example.moviereservation.common.PageResponse;
 import com.example.moviereservation.security.AuthenticatedUser;
+import com.example.moviereservation.security.BookingRateLimiter;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -45,9 +48,11 @@ public class TicketController {
     private static final String ADMIN_ROLE = "ADMIN";
 
     private final TicketService ticketService;
+    private final BookingRateLimiter bookingRateLimiter;
 
-    public TicketController(TicketService ticketService) {
+    public TicketController(TicketService ticketService, BookingRateLimiter bookingRateLimiter) {
         this.ticketService = ticketService;
+        this.bookingRateLimiter = bookingRateLimiter;
     }
 
     @PostMapping
@@ -75,11 +80,15 @@ public class TicketController {
             @ApiResponse(responseCode = "409",
                     description = "The caller holds no seat in that schedule, or the showtime already started",
                     content = @Content(schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "429", description = "Too many checkout attempts",
+                    content = @Content(schema = @Schema(implementation = ApiError.class))),
             @ApiResponse(responseCode = "503", description = "No payment provider is configured or reachable",
                     content = @Content(schema = @Schema(implementation = ApiError.class)))
     })
     public ResponseEntity<TicketCheckoutDto> checkout(@AuthenticationPrincipal AuthenticatedUser principal,
-                                                      @Valid @RequestBody CreateTicketRequest request) {
+                                                      @Valid @RequestBody CreateTicketRequest request,
+                                                      HttpServletRequest servletRequest) {
+        bookingRateLimiter.checkCheckout(principal.id(), servletRequest.getRemoteAddr());
         TicketCheckoutResult result = ticketService.checkout(principal.id(), request);
         TicketCheckoutDto checkout = result.checkout();
         URI location = ServletUriComponentsBuilder.fromCurrentRequest()
@@ -96,16 +105,20 @@ public class TicketController {
     @GetMapping("/me")
     @PreAuthorize("isAuthenticated()")
     @Operation(summary = "The caller's tickets, newest first (USER)",
-             description = "A bounded page of the token owner's tickets with seats, newest first.")
+             description = "A bounded, server-side filtered page of the token owner's tickets with seats, newest first.")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Tickets of the token owner"),
+            @ApiResponse(responseCode = "400", description = "Unknown filter value",
+                    content = @Content(schema = @Schema(implementation = ApiError.class))),
             @ApiResponse(responseCode = "401", description = "Missing or invalid token",
                     content = @Content(schema = @Schema(implementation = ApiError.class)))
     })
     public PageResponse<TicketDto> mine(@AuthenticationPrincipal AuthenticatedUser principal,
+                                        @Parameter(description = "ALL (default), UPCOMING, PAST, or CANCELLED")
+                                        @RequestParam(required = false) String filter,
                                         @RequestParam(required = false) Integer page,
                                         @RequestParam(required = false) Integer size) {
-        return ticketService.listMyTickets(principal.id(), page, size);
+        return ticketService.listMyTickets(principal.id(), filter, page, size);
     }
 
     @GetMapping("/{id}")
@@ -122,6 +135,26 @@ public class TicketController {
     })
     public TicketDto byId(@AuthenticationPrincipal AuthenticatedUser principal, @PathVariable Long id) {
         return ticketService.getTicket(id, principal.id(), ADMIN_ROLE.equals(principal.role()));
+    }
+
+    @GetMapping("/{id}/pass")
+    @PreAuthorize("isAuthenticated()")
+    @Operation(summary = "Cryptographically signed digital pass for a PAID ticket (USER: your own; ADMIN: any)",
+            description = "Returns the HMAC-SHA256 signed QR payload (v1.<ticketId>.<ticketCode>.<hmac>), "
+                    + "deterministic verification code, and pass metadata for entrance check-in.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Signed pass metadata and QR payload"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid token",
+                    content = @Content(schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "403", description = "The ticket belongs to another user",
+                    content = @Content(schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "404", description = "Unknown ticket",
+                    content = @Content(schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "409", description = "Ticket is not PAID",
+                    content = @Content(schema = @Schema(implementation = ApiError.class)))
+    })
+    public TicketPassDto pass(@AuthenticationPrincipal AuthenticatedUser principal, @PathVariable Long id) {
+        return ticketService.getTicketPass(id, principal.id(), ADMIN_ROLE.equals(principal.role()));
     }
 
     @DeleteMapping("/{id}")

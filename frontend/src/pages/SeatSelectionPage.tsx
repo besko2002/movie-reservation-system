@@ -8,12 +8,15 @@ import type { SeatDto, SeatReservationDto } from '../types/seat';
 import * as schedulesApi from '../api/schedulesApi';
 import * as seatsApi from '../api/seatsApi';
 import * as ticketsApi from '../api/ticketsApi';
+import * as adminApi from '../api/adminApi';
 import { ApiException } from '../api/client';
 import { useAuth } from '../context/useAuth';
 import { formatFullDateTime } from '../utils/dateUtils';
 import { formatMoney } from '../utils/moneyUtils';
 
-const MAX_SEATS_PER_USER = 8;
+const DEFAULT_MAX_SEATS_PER_USER = 8;
+const DEFAULT_CANCELLATION_CUTOFF_HOURS = 2;
+const DEFAULT_CURRENCY = 'usd';
 const PENDING_TICKET_KEY = 'cinebook_pending_ticket_id';
 const SAVED_SEATS_KEY = 'cinebook_saved_seats';
 
@@ -49,16 +52,52 @@ export function SeatSelectionPage(): React.JSX.Element {
     isInvalidId ? 'Showtime not found.' : null,
   );
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [maxSeatsPerUser, setMaxSeatsPerUser] = useState<number>(DEFAULT_MAX_SEATS_PER_USER);
+  const [cancellationCutoffHours, setCancellationCutoffHours] = useState<number>(
+    DEFAULT_CANCELLATION_CUTOFF_HOURS,
+  );
+  const [currency, setCurrency] = useState<string>(DEFAULT_CURRENCY);
+  const [liveConnected, setLiveConnected] = useState<boolean>(false);
 
   // Lifecycle & submission race protection (Issue 3)
   const isMountedRef = useRef<boolean>(true);
   const submissionIdRef = useRef<number>(0);
   const ticketCreatedRef = useRef<boolean>(false);
   const heldReservationsRef = useRef<Map<number, SeatReservationDto>>(heldReservations);
+  const selectedSeatIdsRef = useRef<Set<number>>(selectedSeatIds);
 
   useEffect(() => {
     heldReservationsRef.current = heldReservations;
   }, [heldReservations]);
+
+  useEffect(() => {
+    selectedSeatIdsRef.current = selectedSeatIds;
+  }, [selectedSeatIds]);
+
+  // Fetch public booking policy from backend config
+  useEffect(() => {
+    let ignore = false;
+    Promise.resolve()
+      .then(() => adminApi.getAuthConfig())
+      .then((cfg) => {
+        if (ignore || !cfg) return;
+        if (typeof cfg.maxSeatsPerUser === 'number' && cfg.maxSeatsPerUser > 0) {
+          setMaxSeatsPerUser(cfg.maxSeatsPerUser);
+        }
+        if (typeof cfg.cancellationCutoffHours === 'number' && cfg.cancellationCutoffHours >= 0) {
+          setCancellationCutoffHours(cfg.cancellationCutoffHours);
+        }
+        if (typeof cfg.currency === 'string' && cfg.currency.trim().length > 0) {
+          setCurrency(cfg.currency);
+        }
+      })
+      .catch(() => {
+        // Keep safe defaults when config endpoint is unavailable
+      });
+    return () => {
+      ignore = true;
+    };
+  }, []);
 
   // Load schedule and seat map
   useEffect(() => {
@@ -105,13 +144,72 @@ export function SeatSelectionPage(): React.JSX.Element {
   const reloadSeatMap = useCallback(async () => {
     try {
       const mapData = await seatsApi.getSeatMap(scheduleId);
-      if (isMountedRef.current) {
-        setSeats(mapData?.seats || []);
+      if (!isMountedRef.current) return;
+      const latestSeats = mapData?.seats || [];
+      setSeats(latestSeats);
+
+      // If another guest just held or booked a seat that was only selected locally (not held by us),
+      // remove it from selection and inform the user so they never try to checkout a taken seat.
+      const unavailableIds = new Set<number>(
+        latestSeats.filter((s) => s.status !== 'AVAILABLE').map((s) => s.seatId),
+      );
+      const currentSelected = selectedSeatIdsRef.current;
+      let removedAny = false;
+      const nextSelected = new Set<number>();
+      for (const id of currentSelected) {
+        if (!heldReservationsRef.current.has(id) && unavailableIds.has(id)) {
+          removedAny = true;
+        } else {
+          nextSelected.add(id);
+        }
+      }
+      if (removedAny) {
+        setSelectedSeatIds(nextSelected);
+        setInfoMessage('One or more seats you selected were just taken by another guest.');
       }
     } catch {
       // Ignore map reload error
     }
   }, [scheduleId]);
+
+  // Real-time SSE seat stream subscription with clean fallback when EventSource is unavailable
+  useEffect(() => {
+    if (isInvalidId || typeof window === 'undefined' || typeof EventSource === 'undefined') {
+      return;
+    }
+
+    const source = new EventSource(`/api/schedules/${scheduleId}/seats/stream`);
+
+    const handleConnected = () => {
+      if (isMountedRef.current) {
+        setLiveConnected(true);
+      }
+    };
+
+    const handleSeatChange = () => {
+      if (isMountedRef.current) {
+        void reloadSeatMap();
+      }
+    };
+
+    source.onopen = handleConnected;
+    source.addEventListener('connected', handleConnected);
+    source.addEventListener('seat-change', handleSeatChange);
+    source.onerror = () => {
+      if (isMountedRef.current) {
+        setLiveConnected(false);
+      }
+    };
+
+    return () => {
+      source.removeEventListener('connected', handleConnected);
+      source.removeEventListener('seat-change', handleSeatChange);
+      source.close();
+      if (isMountedRef.current) {
+        setLiveConnected(false);
+      }
+    };
+  }, [scheduleId, isInvalidId, reloadSeatMap]);
 
   // Reconcile and apply user reservations, existing pending tickets, and expiries (Issues 1, 2, 4)
   const applyReconciledReservations = useCallback(
@@ -385,11 +483,11 @@ export function SeatSelectionPage(): React.JSX.Element {
         (id) => !heldReservations.has(id),
       ).length;
 
-      if (confirmedCount + heldCount + unheldSelectedCount >= MAX_SEATS_PER_USER) {
+      if (confirmedCount + heldCount + unheldSelectedCount >= maxSeatsPerUser) {
         setInfoMessage(
-          `You can hold a maximum of ${MAX_SEATS_PER_USER} seats per showtime (you have ${confirmedCount} confirmed, ${heldCount} held; remaining allowance: ${Math.max(
+          `You can hold a maximum of ${maxSeatsPerUser} seats per showtime (you have ${confirmedCount} confirmed, ${heldCount} held; remaining allowance: ${Math.max(
             0,
-            MAX_SEATS_PER_USER - (confirmedCount + heldCount),
+            maxSeatsPerUser - (confirmedCount + heldCount),
           )}).`,
         );
         return;
@@ -583,7 +681,7 @@ export function SeatSelectionPage(): React.JSX.Element {
   ).length;
   const remainingAllowance = Math.max(
     0,
-    MAX_SEATS_PER_USER - (confirmedCount + heldCount + unheldSelectedCount),
+    maxSeatsPerUser - (confirmedCount + heldCount + unheldSelectedCount),
   );
 
   return (
@@ -591,8 +689,25 @@ export function SeatSelectionPage(): React.JSX.Element {
       <TopBar step={2} />
 
       <main className="wrap">
-        <div className="kicker">
-          {schedule.movie.title} · {schedule.theater.name} · {formatFullDateTime(schedule.startTime)}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
+          <div className="kicker">
+            {schedule.movie.title} · {schedule.theater.name} · {formatFullDateTime(schedule.startTime)}
+          </div>
+          {liveConnected && (
+            <span
+              className="badge"
+              role="status"
+              style={{
+                background: 'var(--teal)',
+                color: 'var(--paper)',
+                fontSize: '11px',
+                padding: '3px 10px',
+                letterSpacing: '0.08em',
+              }}
+            >
+              ● LIVE SEAT MAP
+            </span>
+          )}
         </div>
         <h1>Pick your seats</h1>
 
@@ -680,6 +795,8 @@ export function SeatSelectionPage(): React.JSX.Element {
               selectedSeatIds={selectedSeatIds}
               onToggleSeat={handleToggleSeat}
               maxSeatsReached={remainingAllowance === 0}
+              maxSeatsPerUser={maxSeatsPerUser}
+              currency={currency}
               disabled={isSubmitting || !isOwnershipReady || !!ownershipError}
             />
           </div>
@@ -723,7 +840,7 @@ export function SeatSelectionPage(): React.JSX.Element {
                           {s.rowLabel}{s.seatNumber} · {s.type === 'VIP' ? 'VIP' : 'Standard'}
                           {isTicketLinked && ' [Reserved]'}
                         </span>
-                        <b>{formatMoney(seatPrice)}</b>
+                        <b>{formatMoney(seatPrice, currency)}</b>
                       </div>
                     );
                   })
@@ -735,7 +852,7 @@ export function SeatSelectionPage(): React.JSX.Element {
                 <span>
                   Total · {selectedSeats.length} {selectedSeats.length === 1 ? 'seat' : 'seats'}
                 </span>
-                <b>{formatMoney(totalPrice)}</b>
+                <b>{formatMoney(totalPrice, currency)}</b>
               </div>
 
               {/* Hold Countdown Clock */}
@@ -767,7 +884,8 @@ export function SeatSelectionPage(): React.JSX.Element {
               </button>
 
               <p className="soft" style={{ fontSize: '13px', lineHeight: 1.5, textAlign: 'center' }}>
-                Secure payment by Stripe · free cancellation until 2 hours before the show
+                Secure payment by Stripe · free cancellation until {cancellationCutoffHours}{' '}
+                {cancellationCutoffHours === 1 ? 'hour' : 'hours'} before the show
               </p>
             </div>
           </aside>

@@ -1372,3 +1372,37 @@ input:focus-visible {
     align-items: flex-start;
   }
 }
+
+/* Printable Cinema Pass Stylesheet */
+@media print {
+  body,
+  .screen,
+  .screen-container {
+    background: #ffffff !important;
+    background-image: none !important;
+  }
+
+  .top,
+  .top-bar,
+  .no-print {
+    display: none !important;
+  }
+
+  .wrap {
+    padding: 0 !important;
+  }
+
+  .printable-modal-backdrop {
+    position: static !important;
+    background: transparent !important;
+    padding: 0 !important;
+  }
+
+  .printable-pass {
+    box-shadow: none !important;
+    border: 2px solid #000000 !important;
+    max-width: 100% !important;
+    margin: 0 auto !important;
+    break-inside: avoid;
+  }
+}

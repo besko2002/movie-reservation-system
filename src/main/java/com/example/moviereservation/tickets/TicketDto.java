@@ -20,6 +20,8 @@ import java.util.List;
  * @param createdAt         when the checkout was started
  * @param paidAt            when the payment landed; {@code null} until then
  * @param cancelledAt       when it was cancelled, expired or refunded; {@code null} otherwise
+ * @param ticketCode        unique human-readable pass code ({@code CB-...})
+ * @param checkedInAt       when the ticket was scanned at the cinema entrance; {@code null} until then
  */
 public record TicketDto(
         Long id,
@@ -34,6 +36,8 @@ public record TicketDto(
         List<TicketSeatDto> seats,
         OffsetDateTime createdAt,
         OffsetDateTime paidAt,
-        OffsetDateTime cancelledAt
+        OffsetDateTime cancelledAt,
+        String ticketCode,
+        OffsetDateTime checkedInAt
 ) {
 }

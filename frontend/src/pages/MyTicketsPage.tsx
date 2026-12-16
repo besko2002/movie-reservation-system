@@ -1,9 +1,11 @@
-import React, { useEffect, useState, useMemo, useRef } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { Link } from 'react-router';
 import { TopBar } from '../components/TopBar';
 import { TicketCard } from '../components/TicketCard';
-import type { TicketDto } from '../types/ticket';
+import { QrCodeSvg } from '../components/QrCodeSvg';
+import type { TicketDto, TicketFilterParam, TicketPassDto } from '../types/ticket';
 import * as ticketsApi from '../api/ticketsApi';
+import * as adminApi from '../api/adminApi';
 import { useAuth } from '../context/useAuth';
 import { formatDateShort, formatTime, formatFullDateTime } from '../utils/dateUtils';
 import { formatMoney } from '../utils/moneyUtils';
@@ -12,6 +14,12 @@ type TicketFilter = 'upcoming' | 'past' | 'cancelled';
 const PENDING_TICKET_KEY = 'cinebook_pending_ticket_id';
 const PAGE_SIZE = 10;
 
+function toFilterParam(filter: TicketFilter): TicketFilterParam {
+  if (filter === 'past') return 'PAST';
+  if (filter === 'cancelled') return 'CANCELLED';
+  return 'UPCOMING';
+}
+
 export function MyTicketsPage(): React.JSX.Element {
   const { user, isLoading: authLoading } = useAuth();
   const [tickets, setTickets] = useState<TicketDto[]>([]);
@@ -19,29 +27,51 @@ export function MyTicketsPage(): React.JSX.Element {
   const [totalPages, setTotalPages] = useState<number>(1);
   const [totalElements, setTotalElements] = useState<number>(0);
   const [filter, setFilter] = useState<TicketFilter>('upcoming');
-  const [loading, setLoading] = useState<boolean>(() => !user && !authLoading ? false : true);
+  const [loading, setLoading] = useState<boolean>(() => (!user && !authLoading ? false : true));
   const [pageError, setPageError] = useState<string | null>(null);
+  const [cancellationCutoffHours, setCancellationCutoffHours] = useState<number>(2);
 
   // Cancellation state
   const [ticketToCancel, setTicketToCancel] = useState<TicketDto | null>(null);
   const [cancellingId, setCancellingId] = useState<number | null>(null);
   const [cancelDialogError, setCancelDialogError] = useState<string | null>(null); // P2-7
 
-  // Voucher modal state
+  // Voucher & signed pass modal state
   const [voucherTicket, setVoucherTicket] = useState<TicketDto | null>(null);
+  const [voucherPass, setVoucherPass] = useState<TicketPassDto | null>(null);
+  const [passLoading, setPassLoading] = useState<boolean>(false);
+  const [copiedPayload, setCopiedPayload] = useState<boolean>(false);
 
   // Focus trap ref for dialogs (P3)
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  // Reference timestamp
-  const [referenceTime] = useState<number>(() => Date.now());
+  // Load public booking policy (cancellation cutoff) from backend config
+  useEffect(() => {
+    let ignore = false;
+    Promise.resolve()
+      .then(() => adminApi.getAuthConfig())
+      .then((cfg) => {
+        if (!ignore && typeof cfg?.cancellationCutoffHours === 'number') {
+          setCancellationCutoffHours(cfg.cancellationCutoffHours);
+        }
+      })
+      .catch(() => {
+        // Keep default 2 hours if config fetch fails
+      });
+    return () => {
+      ignore = true;
+    };
+  }, []);
 
   // Escape key handler for dialogs (P3)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (ticketToCancel) setTicketToCancel(null);
-        if (voucherTicket) setVoucherTicket(null);
+        if (voucherTicket) {
+          setVoucherTicket(null);
+          setVoucherPass(null);
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -80,10 +110,10 @@ export function MyTicketsPage(): React.JSX.Element {
     }
   }, [ticketToCancel, voucherTicket]);
 
-  const loadTickets = async (page: number) => {
+  const loadTickets = async (page: number, activeFilter: TicketFilter) => {
     try {
       setPageError(null);
-      const res = await ticketsApi.getMyTickets(page, PAGE_SIZE);
+      const res = await ticketsApi.getMyTickets(page, PAGE_SIZE, toFilterParam(activeFilter));
       setTickets(res.content);
       setTotalPages(res.totalPages || 1);
       setTotalElements(res.totalElements || res.content.length);
@@ -98,12 +128,13 @@ export function MyTicketsPage(): React.JSX.Element {
     let ignore = false;
     if (user) {
       ticketsApi
-        .getMyTickets(currentPage, PAGE_SIZE)
+        .getMyTickets(currentPage, PAGE_SIZE, toFilterParam(filter))
         .then((res) => {
           if (!ignore) {
             setTickets(res.content);
             setTotalPages(res.totalPages || 1);
             setTotalElements(res.totalElements || res.content.length);
+            setPageError(null);
             setLoading(false);
           }
         })
@@ -118,26 +149,42 @@ export function MyTicketsPage(): React.JSX.Element {
     return () => {
       ignore = true;
     };
-  }, [user, currentPage]);
+  }, [user, currentPage, filter]);
 
-  const filteredTickets = useMemo(() => {
-    return tickets.filter((t) => {
-      const showtime = new Date(t.scheduleStartTime).getTime();
-      const isCancelledOrRefunded =
-        t.status === 'CANCELLED' || t.status === 'REFUNDED' || t.status === 'EXPIRED';
+  const handleFilterChange = (nextFilter: TicketFilter) => {
+    if (nextFilter === filter) return;
+    setLoading(true);
+    setPageError(null);
+    setCurrentPage(0);
+    setFilter(nextFilter);
+  };
 
-      if (filter === 'cancelled') {
-        return isCancelledOrRefunded;
+  const handleOpenVoucher = async (ticket: TicketDto) => {
+    setVoucherTicket(ticket);
+    setVoucherPass(null);
+    setCopiedPayload(false);
+    if (ticket.status !== 'PAID') return;
+    setPassLoading(true);
+    try {
+      const pass = await ticketsApi.getTicketPass(ticket.id);
+      setVoucherPass(pass);
+    } catch {
+      setVoucherPass(null);
+    } finally {
+      setPassLoading(false);
+    }
+  };
+
+  const handleCopyPayload = async (payload: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(payload);
+        setCopiedPayload(true);
       }
-      if (filter === 'upcoming') {
-        return !isCancelledOrRefunded && showtime >= referenceTime;
-      }
-      if (filter === 'past') {
-        return !isCancelledOrRefunded && showtime < referenceTime;
-      }
-      return true;
-    });
-  }, [tickets, filter, referenceTime]);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   // Complete payment: POST /api/tickets {scheduleId} (idempotent), store ticketId, redirect (P1-3)
   const handlePayTicket = async (ticket: TicketDto) => {
@@ -175,7 +222,7 @@ export function MyTicketsPage(): React.JSX.Element {
       }
 
       setTicketToCancel(null);
-      await loadTickets(currentPage);
+      await loadTickets(currentPage, filter);
     } catch (err) {
       // P2-7: Show error inside the dialog instead of closing
       setCancelDialogError(err instanceof Error ? err.message : 'Cancellation failed.');
@@ -231,18 +278,18 @@ export function MyTicketsPage(): React.JSX.Element {
       <TopBar />
 
       <main className="wrap">
-        <div className="kicker">Customer Account</div>
-        <h1>My tickets</h1>
+        <div className="kicker no-print">Customer Account</div>
+        <h1 className="no-print">My tickets</h1>
 
         {pageError && (
-          <div className="error-banner" role="alert" style={{ marginTop: 'var(--space-4)' }}>
+          <div className="error-banner no-print" role="alert" style={{ marginTop: 'var(--space-4)' }}>
             {pageError}
           </div>
         )}
 
-        {/* Filter Buttons in Retro Style */}
+        {/* Filter Buttons in Retro Style (Server-Side Filtered) */}
         <div
-          className="controls"
+          className="controls no-print"
           style={{ marginTop: 'var(--space-6)', justifyContent: 'flex-start' }}
         >
           <div className="genres">
@@ -250,7 +297,7 @@ export function MyTicketsPage(): React.JSX.Element {
               type="button"
               aria-pressed={filter === 'upcoming'}
               className={`tag ${filter === 'upcoming' ? 'on' : ''}`}
-              onClick={() => setFilter('upcoming')}
+              onClick={() => handleFilterChange('upcoming')}
             >
               Upcoming showtimes
             </button>
@@ -258,7 +305,7 @@ export function MyTicketsPage(): React.JSX.Element {
               type="button"
               aria-pressed={filter === 'past'}
               className={`tag ${filter === 'past' ? 'on' : ''}`}
-              onClick={() => setFilter('past')}
+              onClick={() => handleFilterChange('past')}
             >
               Past showtimes
             </button>
@@ -266,7 +313,7 @@ export function MyTicketsPage(): React.JSX.Element {
               type="button"
               aria-pressed={filter === 'cancelled'}
               className={`tag ${filter === 'cancelled' ? 'on' : ''}`}
-              onClick={() => setFilter('cancelled')}
+              onClick={() => handleFilterChange('cancelled')}
             >
               Cancelled &amp; refunded
             </button>
@@ -274,13 +321,13 @@ export function MyTicketsPage(): React.JSX.Element {
         </div>
 
         {/* Tickets List */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)', marginTop: 'var(--space-6)' }}>
+        <div className="no-print" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)', marginTop: 'var(--space-6)' }}>
           {loading ? (
             <>
               <div className="skeleton" style={{ height: '140px', border: '3px solid var(--ink)' }} />
               <div className="skeleton" style={{ height: '140px', border: '3px solid var(--ink)' }} />
             </>
-          ) : filteredTickets.length === 0 ? (
+          ) : tickets.length === 0 ? (
             <div
               style={{
                 textAlign: 'center',
@@ -306,17 +353,18 @@ export function MyTicketsPage(): React.JSX.Element {
               )}
             </div>
           ) : (
-            filteredTickets.map((ticket) => (
+            tickets.map((ticket) => (
               <TicketCard
                 key={ticket.id}
                 ticket={ticket}
                 isCancelling={cancellingId === ticket.id}
+                cancellationCutoffHours={cancellationCutoffHours}
                 onCancel={() => {
                   setCancelDialogError(null);
                   setTicketToCancel(ticket);
                 }}
                 onPay={handlePayTicket}
-                onViewVoucher={() => setVoucherTicket(ticket)}
+                onViewVoucher={() => void handleOpenVoucher(ticket)}
               />
             ))
           )}
@@ -325,6 +373,7 @@ export function MyTicketsPage(): React.JSX.Element {
         {/* Pagination Controls (P3) */}
         {totalPages > 1 && (
           <div
+            className="no-print"
             style={{
               display: 'flex',
               justifyContent: 'center',
@@ -338,7 +387,10 @@ export function MyTicketsPage(): React.JSX.Element {
               type="button"
               className="btn btn-compact"
               disabled={currentPage === 0 || loading}
-              onClick={() => setCurrentPage((p) => Math.max(0, p - 1))}
+              onClick={() => {
+                setLoading(true);
+                setCurrentPage((p) => Math.max(0, p - 1));
+              }}
               aria-label="Previous page"
             >
               ← Previous
@@ -350,7 +402,10 @@ export function MyTicketsPage(): React.JSX.Element {
               type="button"
               className="btn btn-compact"
               disabled={currentPage >= totalPages - 1 || loading}
-              onClick={() => setCurrentPage((p) => p + 1)}
+              onClick={() => {
+                setLoading(true);
+                setCurrentPage((p) => p + 1);
+              }}
               aria-label="Next page"
             >
               Next →
@@ -361,7 +416,7 @@ export function MyTicketsPage(): React.JSX.Element {
         {/* Cancellation Confirmation Dialog (P2-7, P3: aria-modal, focus trap, Escape) */}
         {ticketToCancel && (
           <div
-            className="modal-backdrop"
+            className="modal-backdrop no-print"
             style={{
               position: 'fixed',
               inset: 0,
@@ -428,10 +483,10 @@ export function MyTicketsPage(): React.JSX.Element {
           </div>
         )}
 
-        {/* Voucher Modal (P3: aria-modal, focus trap, Escape) */}
+        {/* Signed QR Pass & Printable Voucher Modal (P3: aria-modal, focus trap, Escape) */}
         {voucherTicket && (
           <div
-            className="modal-backdrop"
+            className="modal-backdrop printable-modal-backdrop"
             style={{
               position: 'fixed',
               inset: 0,
@@ -447,6 +502,7 @@ export function MyTicketsPage(): React.JSX.Element {
           >
             <div
               ref={dialogRef}
+              className="printable-pass"
               style={{
                 maxWidth: '480px',
                 width: '100%',
@@ -456,7 +512,9 @@ export function MyTicketsPage(): React.JSX.Element {
               }}
             >
               <div className="poster p2" style={{ height: '140px', position: 'relative' }}>
-                <span className="stamp">● {voucherTicket.status}</span>
+                <span className="stamp">
+                  ● {voucherPass?.checkedInAt || voucherTicket.checkedInAt ? 'CHECKED IN' : voucherTicket.status}
+                </span>
                 <b id="voucher-dialog-title" style={{ fontSize: '32px' }}>
                   {voucherTicket.movieTitle}
                 </b>
@@ -482,6 +540,12 @@ export function MyTicketsPage(): React.JSX.Element {
                     <span className="soft">TOTAL</span>
                     <div><b>{formatMoney(voucherTicket.totalPrice, voucherTicket.currency)}</b></div>
                   </div>
+                  {voucherPass?.theaterName && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <span className="soft">HALL</span>
+                      <div><b>{voucherPass.theaterName}</b></div>
+                    </div>
+                  )}
                 </div>
 
                 <div
@@ -493,22 +557,66 @@ export function MyTicketsPage(): React.JSX.Element {
                   }}
                 >
                   <span className="soft" style={{ fontSize: '11px', letterSpacing: '0.12em', fontWeight: 800 }}>
-                    SHOW AT ENTRANCE
+                    SIGNED ENTRANCE PASS
                   </span>
-                  <div style={{ fontFamily: 'var(--display)', fontSize: '24px', letterSpacing: '0.1em', marginTop: 'var(--space-1)' }}>
-                    CB-{voucherTicket.id}-{voucherTicket.seats.map((s) => `${s.rowLabel}${s.seatNumber}`).join('')}
-                  </div>
-                  <div className="soft" style={{ fontSize: '11px', marginTop: 'var(--space-1)' }}>
+
+                  {passLoading ? (
+                    <div className="soft" style={{ padding: 'var(--space-4) 0', fontSize: '13px' }}>
+                      Generating cryptographic pass…
+                    </div>
+                  ) : voucherPass ? (
+                    <div style={{ marginTop: 'var(--space-3)' }}>
+                      <QrCodeSvg
+                        value={voucherPass.qrPayload}
+                        size={156}
+                        label={`Signed QR pass for ticket ${voucherPass.ticketCode}`}
+                      />
+                      <div style={{ fontFamily: 'var(--display)', fontSize: '24px', letterSpacing: '0.1em', marginTop: 'var(--space-2)' }}>
+                        {voucherPass.ticketCode}
+                      </div>
+                      <div className="soft" style={{ fontSize: '12px', fontFamily: 'monospace' }}>
+                        VERIFY: <b>{voucherPass.verificationCode}</b>
+                      </div>
+                      <div className="no-print" style={{ marginTop: 'var(--space-2)' }}>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ fontSize: '11px', padding: '4px 10px' }}
+                          onClick={() => void handleCopyPayload(voucherPass.qrPayload)}
+                        >
+                          {copiedPayload ? '✓ Signed payload copied' : 'Copy signed QR payload'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ fontFamily: 'var(--display)', fontSize: '24px', letterSpacing: '0.1em', marginTop: 'var(--space-1)' }}>
+                      {voucherTicket.ticketCode ||
+                        `CB-${voucherTicket.id}-${voucherTicket.seats.map((s) => `${s.rowLabel}${s.seatNumber}`).join('')}`}
+                    </div>
+                  )}
+
+                  <div className="soft" style={{ fontSize: '11px', marginTop: 'var(--space-2)' }}>
                     {formatFullDateTime(voucherTicket.scheduleStartTime)}
                   </div>
                 </div>
 
-                <div style={{ marginTop: 'var(--space-6)', textAlign: 'center' }}>
+                <div className="no-print" style={{ marginTop: 'var(--space-6)', display: 'flex', gap: 'var(--space-3)' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ flex: 1 }}
+                    onClick={() => window.print()}
+                  >
+                    Print pass
+                  </button>
                   <button
                     type="button"
                     className="btn red"
-                    style={{ width: '100%' }}
-                    onClick={() => setVoucherTicket(null)}
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      setVoucherTicket(null);
+                      setVoucherPass(null);
+                    }}
                   >
                     Close voucher
                   </button>

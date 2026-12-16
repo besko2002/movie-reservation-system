@@ -5,9 +5,11 @@ import * as schedulesApi from '../../api/schedulesApi';
 import type { AdminTicket, OccupancyReport, RevenueReport } from '../../types/admin';
 import type { ScheduleSummary } from '../../types/schedule';
 import { addDaysToDateString, isValidTimeZone, localDayRange, todayInZone } from '../../utils/dateUtils';
+import { formatMoney } from '../../utils/moneyUtils';
 
 export function AdminReportsPage(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<'revenue' | 'occupancy' | 'tickets'>('revenue');
+  const [defaultCurrency, setDefaultCurrency] = useState<string>('usd');
 
   // Report days are cinema days (app.schedule.zone, the zone the daily breakdown uses), not UTC days.
   const [cinemaZone, setCinemaZone] = useState<string | null>(null);
@@ -34,6 +36,23 @@ export function AdminReportsPage(): React.JSX.Element {
   const [totalTicketPages, setTotalTicketPages] = useState<number>(1);
   const [isTicketsLoading, setIsTicketsLoading] = useState(false);
   const [ticketsError, setTicketsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let ignore = false;
+    Promise.resolve()
+      .then(() => adminApi.getAuthConfig())
+      .then((cfg) => {
+        if (!ignore && typeof cfg?.currency === 'string' && cfg.currency.trim().length > 0) {
+          setDefaultCurrency(cfg.currency);
+        }
+      })
+      .catch(() => {
+        // Keep default currency when config endpoint is unavailable
+      });
+    return () => {
+      ignore = true;
+    };
+  }, []);
 
   // Load schedules once for occupancy dropdown
   useEffect(() => {
@@ -171,13 +190,10 @@ export function AdminReportsPage(): React.JSX.Element {
     }
   };
 
-  const formatCurrency = (amount: number | string | undefined | null, curr = 'USD') => {
+  const formatCurrency = (amount: number | string | undefined | null, curr = defaultCurrency) => {
     const val = typeof amount === 'number' ? amount : Number(amount);
-    if (isNaN(val)) return '$0.00';
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: curr,
-    }).format(val);
+    if (isNaN(val)) return formatMoney(0, curr);
+    return formatMoney(val, curr);
   };
 
   const getStatusBadge = (status: string) => {
@@ -471,7 +487,7 @@ export function AdminReportsPage(): React.JSX.Element {
                 <div style={{ textAlign: 'right' }}>
                   <div className="kicker" style={{ color: 'var(--mustard)' }}>Revenue Collected</div>
                   <div style={{ fontSize: '26px', fontWeight: 'bold', fontFamily: 'monospace' }}>
-                    ${Number(occupancyData.revenue).toFixed(2)}
+                    {formatCurrency(occupancyData.revenue, defaultCurrency)}
                   </div>
                 </div>
               </div>
@@ -673,7 +689,7 @@ export function AdminReportsPage(): React.JSX.Element {
                             : '—'}
                         </td>
                         <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 'bold', fontFamily: 'monospace' }}>
-                          ${Number(t.totalPrice || 0).toFixed(2)}
+                          {formatCurrency(t.totalPrice || 0, t.currency || defaultCurrency)}
                         </td>
                         <td style={{ padding: '10px 14px', fontSize: '12px', color: 'var(--ink-soft)' }}>
                           {new Date(t.createdAt).toLocaleString()}

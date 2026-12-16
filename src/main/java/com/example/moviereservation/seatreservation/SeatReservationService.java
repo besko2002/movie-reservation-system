@@ -8,8 +8,12 @@ import com.example.moviereservation.movies.ScheduleService;
 import com.example.moviereservation.movies.SchedulePricesDto;
 import com.example.moviereservation.theaters.SeatDto;
 import com.example.moviereservation.theaters.TheaterService;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.access.AccessDeniedException;
@@ -86,6 +90,11 @@ public class SeatReservationService {
     private final SeatReservationRepository reservationRepository;
     private final ScheduleService scheduleService;
     private final TheaterService theaterService;
+    private final SeatStreamBroker seatStreamBroker;
+    private final MeterRegistry meterRegistry;
+    private final Counter seatHoldsCounter;
+    private final Counter seatConflictsCounter;
+    private final Timer seatHoldTimer;
 
     private final int holdMinutes;
     private final int maxSeatsPerRequest;
@@ -94,12 +103,31 @@ public class SeatReservationService {
     public SeatReservationService(SeatReservationRepository reservationRepository,
                                   ScheduleService scheduleService,
                                   TheaterService theaterService,
+                                  SeatStreamBroker seatStreamBroker,
+                                  ObjectProvider<MeterRegistry> meterRegistryProvider,
                                   @Value("${app.reservation.hold-minutes}") int holdMinutes,
                                   @Value("${app.reservation.max-seats}") int maxSeatsPerRequest,
                                   @Value("${app.reservation.max-seats-per-user}") int maxSeatsPerUser) {
         this.reservationRepository = reservationRepository;
         this.scheduleService = scheduleService;
         this.theaterService = theaterService;
+        this.seatStreamBroker = seatStreamBroker;
+        this.meterRegistry = meterRegistryProvider.getIfAvailable();
+        this.seatHoldsCounter = meterRegistry != null
+                ? Counter.builder("cinema.seat.holds")
+                        .description("Total successful seat hold operations")
+                        .register(meterRegistry)
+                : null;
+        this.seatConflictsCounter = meterRegistry != null
+                ? Counter.builder("cinema.seat.conflicts")
+                        .description("Total seat hold conflicts (race, taken, or per-user limit)")
+                        .register(meterRegistry)
+                : null;
+        this.seatHoldTimer = meterRegistry != null
+                ? Timer.builder("cinema.seat.hold.duration")
+                        .description("Latency of seat hold requests")
+                        .register(meterRegistry)
+                : null;
         this.holdMinutes = holdMinutes;
         this.maxSeatsPerRequest = maxSeatsPerRequest;
         this.maxSeatsPerUser = maxSeatsPerUser;
@@ -118,6 +146,12 @@ public class SeatReservationService {
     /** @return how many active seats one user may hold in one schedule */
     public int getMaxSeatsPerUser() {
         return maxSeatsPerUser;
+    }
+
+    /** Verifies that the schedule exists, throwing 404 otherwise (used by the SSE seat stream). */
+    @Transactional(readOnly = true)
+    public void requireScheduleExists(Long scheduleId) {
+        requireSchedule(scheduleId);
     }
 
     // --- seat map ------------------------------------------------------------------------------
@@ -174,6 +208,22 @@ public class SeatReservationService {
      */
     @Transactional
     public SeatHoldDto holdSeats(Long userId, HoldSeatsRequest request) {
+        Timer.Sample sample = meterRegistry != null ? Timer.start(meterRegistry) : null;
+        try {
+            return executeHoldSeats(userId, request);
+        } catch (ConflictException ex) {
+            if (seatConflictsCounter != null) {
+                seatConflictsCounter.increment();
+            }
+            throw ex;
+        } finally {
+            if (sample != null && seatHoldTimer != null) {
+                sample.stop(seatHoldTimer);
+            }
+        }
+    }
+
+    private SeatHoldDto executeHoldSeats(Long userId, HoldSeatsRequest request) {
         Long scheduleId = request.scheduleId();
         List<Long> seatIds = requireUsableSeatIds(request.seatIds());
         requireSchedule(scheduleId);
@@ -264,6 +314,10 @@ public class SeatReservationService {
         BigDecimal total = money(heldSeats.stream()
                 .map(HeldSeatDto::price)
                 .reduce(BigDecimal.ZERO, BigDecimal::add));
+        if (seatHoldsCounter != null) {
+            seatHoldsCounter.increment();
+        }
+        seatStreamBroker.publishAfterCommit(scheduleId, "SEATS_HELD", seatIds);
         log.info("User {} held {} seat(s) of schedule {} until {}", userId, heldSeats.size(), scheduleId,
                 format(expiresAt));
         return new SeatHoldDto(heldSeats.stream().map(HeldSeatDto::reservationId).toList(),
@@ -553,6 +607,8 @@ public class SeatReservationService {
                 }
                 reservation.release();
                 reservationRepository.flush();
+                seatStreamBroker.publishAfterCommit(
+                        reservation.getScheduleId(), "SEATS_RELEASED", List.of(reservation.getSeatId()));
                 log.info("Released reservation id={} (seat {} of schedule {}) by user {}",
                         reservationId, reservation.getSeatId(), reservation.getScheduleId(), requesterId);
             }
@@ -572,13 +628,18 @@ public class SeatReservationService {
             return 0;
         }
         int released = 0;
+        Map<Long, List<Long>> releasedBySchedule = new LinkedHashMap<>();
         for (SeatReservation reservation : reservationRepository.findAllById(reservationIds)) {
             if (reservation.getStatus() == ReservationStatus.HELD) {
                 reservation.release();
                 released++;
+                releasedBySchedule.computeIfAbsent(reservation.getScheduleId(), unused -> new ArrayList<>())
+                        .add(reservation.getSeatId());
             }
         }
         reservationRepository.flush();
+        releasedBySchedule.forEach((scheduleId, seatIds) ->
+                seatStreamBroker.publishAfterCommit(scheduleId, "SEATS_RELEASED", seatIds));
         return released;
     }
 
@@ -594,13 +655,18 @@ public class SeatReservationService {
             return 0;
         }
         int released = 0;
+        Map<Long, List<Long>> releasedBySchedule = new LinkedHashMap<>();
         for (SeatReservation reservation : reservationRepository.findByTicketIdOrderByIdAsc(ticketId)) {
             if (reservation.getStatus() != ReservationStatus.RELEASED) {
                 reservation.release();
                 released++;
+                releasedBySchedule.computeIfAbsent(reservation.getScheduleId(), unused -> new ArrayList<>())
+                        .add(reservation.getSeatId());
             }
         }
         reservationRepository.flush();
+        releasedBySchedule.forEach((scheduleId, seatIds) ->
+                seatStreamBroker.publishAfterCommit(scheduleId, "SEATS_RELEASED", seatIds));
         return released;
     }
 
@@ -617,6 +683,10 @@ public class SeatReservationService {
         List<SeatReservation> held = heldRowsForUser(userId, scheduleId, now);
         held.forEach(SeatReservation::release);
         reservationRepository.flush();
+        if (!held.isEmpty()) {
+            seatStreamBroker.publishAfterCommit(scheduleId, "SEATS_RELEASED",
+                    held.stream().map(SeatReservation::getSeatId).toList());
+        }
         return held.size();
     }
 
@@ -783,6 +853,8 @@ public class SeatReservationService {
         }
         live.forEach(reservation -> reservation.confirm(ticketId));
         reservationRepository.flush();
+        seatStreamBroker.publishAfterCommit(live.get(0).getScheduleId(), "SEATS_BOOKED",
+                live.stream().map(SeatReservation::getSeatId).toList());
         log.info("Confirmed {} seat(s) of ticket {} (user {}, schedule {})",
                 live.size(), ticketId, live.get(0).getUserId(), live.get(0).getScheduleId());
         return live.stream().map(SeatReservationDto::from).toList();
@@ -798,9 +870,22 @@ public class SeatReservationService {
      */
     @Transactional
     public int releaseExpiredHolds() {
+        OffsetDateTime now = OffsetDateTime.now();
+        List<Object[]> expiredTargets = reservationRepository.findExpiredHoldTargets(ReservationStatus.HELD, now);
+        if (expiredTargets.isEmpty()) {
+            return 0;
+        }
         int released = reservationRepository.releaseExpiredHolds(
-                ReservationStatus.HELD, ReservationStatus.RELEASED, OffsetDateTime.now());
+                ReservationStatus.HELD, ReservationStatus.RELEASED, now);
         if (released > 0) {
+            Map<Long, List<Long>> expiredBySchedule = new LinkedHashMap<>();
+            for (Object[] row : expiredTargets) {
+                Long scheduleId = ((Number) row[0]).longValue();
+                Long seatId = ((Number) row[1]).longValue();
+                expiredBySchedule.computeIfAbsent(scheduleId, unused -> new ArrayList<>()).add(seatId);
+            }
+            expiredBySchedule.forEach((scheduleId, seatIds) ->
+                    seatStreamBroker.publishAfterCommit(scheduleId, "HOLDS_EXPIRED", seatIds));
             log.info("Expiry sweep released {} stale hold(s)", released);
         }
         return released;

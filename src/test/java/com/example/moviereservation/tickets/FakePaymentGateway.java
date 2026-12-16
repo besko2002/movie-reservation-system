@@ -1,6 +1,7 @@
 package com.example.moviereservation.tickets;
 
 import com.example.moviereservation.common.ServiceUnavailableException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -55,6 +56,8 @@ class FakePaymentGateway implements PaymentGateway {
     private final List<String> expiredSessions = Collections.synchronizedList(new ArrayList<>());
 
     private volatile boolean failRefunds = false;
+    private volatile boolean refundCalledInsideTransaction = false;
+    private volatile boolean expireCalledInsideTransaction = false;
     private volatile boolean validateCheckoutExpiry;
     private volatile boolean failNextCreateBeforeSession = false;
     private volatile boolean failNextCreateAfterSession = false;
@@ -161,6 +164,9 @@ class FakePaymentGateway implements PaymentGateway {
 
     @Override
     public RefundDto refund(String paymentIntentId, BigDecimal amount, String idempotencyKey) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            refundCalledInsideTransaction = true;
+        }
         if (failRefunds) {
             throw new ServiceUnavailableException(
                     "The payment provider could not process the refund right now; please try again");
@@ -173,6 +179,9 @@ class FakePaymentGateway implements PaymentGateway {
 
     @Override
     public void expireCheckoutSession(String sessionId) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            expireCalledInsideTransaction = true;
+        }
         synchronized (this) {
             expiredSessions.add(sessionId);
             sessionsById.remove(sessionId);
@@ -223,6 +232,8 @@ class FakePaymentGateway implements PaymentGateway {
 
     synchronized void reset() {
         failRefunds = false;
+        refundCalledInsideTransaction = false;
+        expireCalledInsideTransaction = false;
         validateCheckoutExpiry = false;
         failNextCreateBeforeSession = false;
         failNextCreateAfterSession = false;
@@ -243,6 +254,14 @@ class FakePaymentGateway implements PaymentGateway {
 
     synchronized List<String> expiredSessionIds() {
         return List.copyOf(expiredSessions);
+    }
+
+    boolean wasRefundCalledInsideTransaction() {
+        return refundCalledInsideTransaction;
+    }
+
+    boolean wasExpireCalledInsideTransaction() {
+        return expireCalledInsideTransaction;
     }
 
     /** @return the refund recorded for that payment intent, if the code asked for one */

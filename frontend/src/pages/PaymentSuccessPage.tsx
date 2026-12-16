@@ -1,11 +1,13 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { Link } from 'react-router';
-import type { TicketDto } from '../types/ticket';
+import type { TicketDto, TicketPassDto } from '../types/ticket';
 import * as ticketsApi from '../api/ticketsApi';
+import * as adminApi from '../api/adminApi';
 import { ApiException } from '../api/client';
 import { formatCancellationCutoff, formatFullDateTime, formatTime, formatDateShort } from '../utils/dateUtils';
 import { formatMoney } from '../utils/moneyUtils';
 import { TopBar } from '../components/TopBar';
+import { QrCodeSvg } from '../components/QrCodeSvg';
 
 const PENDING_TICKET_KEY = 'cinebook_pending_ticket_id';
 const POLL_BUDGET_MS = 60000; // ~60s budget (P2-1)
@@ -21,6 +23,8 @@ export function PaymentSuccessPage(): React.JSX.Element {
   });
 
   const [ticket, setTicket] = useState<TicketDto | null>(null);
+  const [ticketPass, setTicketPass] = useState<TicketPassDto | null>(null);
+  const [cancellationCutoffHours, setCancellationCutoffHours] = useState<number>(2);
   const [isPolling, setIsPolling] = useState<boolean>(true);
   const [timeoutReached, setTimeoutReached] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -179,6 +183,42 @@ export function PaymentSuccessPage(): React.JSX.Element {
     };
   }, [startPollingCycle]);
 
+  useEffect(() => {
+    let ignore = false;
+    Promise.resolve()
+      .then(() => adminApi.getAuthConfig())
+      .then((cfg) => {
+        if (!ignore && typeof cfg?.cancellationCutoffHours === 'number') {
+          setCancellationCutoffHours(cfg.cancellationCutoffHours);
+        }
+      })
+      .catch(() => {
+        // Keep default 2 hours
+      });
+    return () => {
+      ignore = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let ignore = false;
+    if (ticket && ticket.status === 'PAID') {
+      Promise.resolve()
+        .then(() => ticketsApi.getTicketPass(ticket.id))
+        .then((pass) => {
+          if (!ignore && pass) {
+            setTicketPass(pass);
+          }
+        })
+        .catch(() => {
+          // Pass endpoint optional when running against mocked unit tests
+        });
+    }
+    return () => {
+      ignore = true;
+    };
+  }, [ticket]);
+
   // "Check again" restarts discovery as well as polling with a fresh budget (Issue 7)
   const handleCheckAgain = () => {
     setError(null);
@@ -238,17 +278,20 @@ export function PaymentSuccessPage(): React.JSX.Element {
 
         {!isPolling && ticket && ticket.status === 'PAID' && (
           <div className="success-layout" style={{ display: 'grid', gridTemplateColumns: '1fr 420px', gap: 'var(--space-8)', marginTop: 'var(--space-4)' }}>
-            <div>
+            <div className="no-print">
               <div className="kicker">Booking Confirmed</div>
               <h1 style={{ marginTop: 'var(--space-2)' }}>You&apos;re going to the movies!</h1>
               <p className="soft" style={{ marginTop: 'var(--space-3)', fontSize: '16px', lineHeight: 1.6, maxWidth: '600px' }}>
                 Payment confirmed by Stripe. Your {ticket.seatCount} {ticket.seatCount === 1 ? 'seat is' : 'seats are'} locked in —
-                show this ticket voucher at the cinema entrance. A copy is always accessible in{' '}
+                show this cryptographically signed pass at the cinema entrance. A copy is always accessible in{' '}
                 <Link to="/tickets" style={{ color: 'var(--red)', fontWeight: 800 }}>My tickets</Link>.
               </p>
 
-              <div className="acts" style={{ marginTop: 'var(--space-6)', display: 'flex', gap: 'var(--space-3)' }}>
-                <Link to="/tickets" className="btn red">
+              <div className="acts" style={{ marginTop: 'var(--space-6)', display: 'flex', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
+                <button type="button" className="btn red" onClick={() => window.print()}>
+                  Print / Save Pass
+                </button>
+                <Link to="/tickets" className="btn">
                   View my tickets
                 </Link>
                 <Link to="/" className="btn">
@@ -271,14 +314,15 @@ export function PaymentSuccessPage(): React.JSX.Element {
                 <span style={{ fontSize: '24px' }}>↺</span>
                 <div style={{ fontSize: '13px', lineHeight: 1.5 }}>
                   <b>Changed your plans?</b> Cancel for a full refund until{' '}
-                  <b>{formatCancellationCutoff(ticket.scheduleStartTime)}</b> (2 hours before showtime).
+                  <b>{formatCancellationCutoff(ticket.scheduleStartTime, cancellationCutoffHours)}</b> ({cancellationCutoffHours}{' '}
+                  {cancellationCutoffHours === 1 ? 'hour' : 'hours'} before showtime).
                 </div>
               </div>
             </div>
 
-            {/* Retro Ticket Voucher Card */}
+            {/* Retro Ticket Voucher & Signed QR Pass Card */}
             <div
-              className="ticket"
+              className="ticket printable-pass"
               style={{
                 background: 'var(--paper)',
                 border: '3px solid var(--ink)',
@@ -313,6 +357,12 @@ export function PaymentSuccessPage(): React.JSX.Element {
                     <span className="soft">TOTAL PAID</span>
                     <div><b>{formatMoney(ticket.totalPrice, ticket.currency)}</b></div>
                   </div>
+                  {ticketPass?.theaterName && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <span className="soft">HALL</span>
+                      <div><b>{ticketPass.theaterName}</b></div>
+                    </div>
+                  )}
                 </div>
 
                 <div
@@ -324,9 +374,32 @@ export function PaymentSuccessPage(): React.JSX.Element {
                   }}
                 >
                   <span className="soft" style={{ fontSize: '11px', letterSpacing: '0.12em', fontWeight: 800 }}>
-                    SHOW AT ENTRANCE
+                    {ticketPass ? 'SIGNED ENTRANCE PASS' : 'SHOW AT ENTRANCE'}
                   </span>
-                  <div style={{ fontFamily: 'var(--display)', fontSize: '24px', letterSpacing: '0.1em', marginTop: 'var(--space-1)' }}>
+                  {ticketPass && (
+                    <div style={{ marginTop: 'var(--space-2)' }}>
+                      <QrCodeSvg
+                        value={ticketPass.qrPayload}
+                        size={148}
+                        label={`Signed QR pass for ticket ${ticketPass.ticketCode}`}
+                      />
+                      <div style={{ fontFamily: 'var(--display)', fontSize: '24px', letterSpacing: '0.1em', marginTop: 'var(--space-2)' }}>
+                        {ticketPass.ticketCode}
+                      </div>
+                      <div className="soft" style={{ fontSize: '12px', fontFamily: 'monospace' }}>
+                        VERIFY: <b>{ticketPass.verificationCode}</b>
+                      </div>
+                    </div>
+                  )}
+                  <div
+                    style={{
+                      fontFamily: ticketPass ? 'monospace' : 'var(--display)',
+                      fontSize: ticketPass ? '12px' : '24px',
+                      letterSpacing: '0.1em',
+                      marginTop: 'var(--space-1)',
+                    }}
+                    className={ticketPass ? 'soft' : undefined}
+                  >
                     CB-{ticket.id}-{ticket.seats.map((s) => `${s.rowLabel}${s.seatNumber}`).join('')}
                   </div>
                   <div className="soft" style={{ fontSize: '11px', marginTop: 'var(--space-1)' }}>

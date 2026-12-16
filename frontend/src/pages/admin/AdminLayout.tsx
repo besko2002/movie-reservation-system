@@ -54,6 +54,12 @@ export function AdminLayout({ children, title, subtitle }: AdminLayoutProps): Re
           >
             Reports
           </NavLink>
+          <NavLink
+            to="/admin/check-in"
+            className={({ isActive }) => (isActive ? 'on' : '')}
+          >
+            Check-In
+          </NavLink>
         </nav>
 
         <div className="user">

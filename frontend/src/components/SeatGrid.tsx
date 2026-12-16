@@ -1,11 +1,14 @@
 import React, { useState, useRef } from 'react';
 import type { SeatDto } from '../types/seat';
+import { formatMoney } from '../utils/moneyUtils';
 
 interface SeatGridProps {
   seats: SeatDto[];
   selectedSeatIds: Set<number>;
   onToggleSeat: (seat: SeatDto) => void;
   maxSeatsReached?: boolean;
+  maxSeatsPerUser?: number;
+  currency?: string;
   disabled?: boolean;
 }
 
@@ -14,6 +17,8 @@ export function SeatGrid({
   selectedSeatIds,
   onToggleSeat,
   maxSeatsReached = false,
+  maxSeatsPerUser = 8,
+  currency = 'usd',
   disabled = false,
 }: SeatGridProps): React.JSX.Element {
   // Group seats by row
@@ -128,9 +133,10 @@ export function SeatGrid({
                 const isDisabled = disabled || (!isAvailable && !isSelected) || limitDisabled;
 
                 const limitExplanation = limitDisabled
-                  ? ' (Selection limit reached: maximum 8 seats per user for this showtime)'
+                  ? ` (Selection limit reached: maximum ${maxSeatsPerUser} seats per user for this showtime)`
                   : '';
 
+                const formattedPrice = formatMoney(seat.price, currency);
                 const isFocused = effectiveFocusedSeatId === seat.seatId;
 
                 return (
@@ -152,8 +158,8 @@ export function SeatGrid({
                     }}
                     onKeyDown={(e) => handleKeyDown(e, seat.rowLabel, seat.seatNumber)}
                     onFocus={() => setFocusedSeatId(seat.seatId)}
-                    aria-label={`Seat ${seat.rowLabel}${seat.seatNumber}, ${isVip ? 'VIP' : 'Standard'}, $${seat.price.toFixed(2)}, ${statusDescription}${limitExplanation}`}
-                    title={`Seat ${seat.rowLabel}${seat.seatNumber} (${isVip ? 'VIP' : 'Standard'}) - $${seat.price.toFixed(2)} [${statusDescription}]${limitExplanation}`}
+                    aria-label={`Seat ${seat.rowLabel}${seat.seatNumber}, ${isVip ? 'VIP' : 'Standard'}, ${formattedPrice}, ${statusDescription}${limitExplanation}`}
+                    title={`Seat ${seat.rowLabel}${seat.seatNumber} (${isVip ? 'VIP' : 'Standard'}) - ${formattedPrice} [${statusDescription}]${limitExplanation}`}
                   >
                     <span aria-hidden="true">{symbol}</span>
                   </button>

@@ -4,10 +4,10 @@ package com.example.moviereservation.tickets;
  * Lifecycle of a ticket. Mirrors the {@code CHECK} constraint of {@code tickets.status}.
  *
  * <pre>
- *   PENDING_PAYMENT --(checkout.session.completed)--&gt; PAID --(charge.refunded | DELETE)--&gt; REFUNDED
- *          |  |                                        |
- *          |  +--(checkout.session.expired)-----------&gt; EXPIRED
- *          +-----(DELETE | payment_intent.payment_failed)--&gt; CANCELLED
+ *   PENDING_PAYMENT --(checkout.session.completed | async_payment_succeeded)--&gt; PAID --(charge.refunded | DELETE)--&gt; REFUNDED
+ *          |  |                                                                   |
+ *          |  +--(checkout.session.expired)--------------------------------------&gt; EXPIRED
+ *          +-----(DELETE | checkout.session.async_payment_failed)----------------&gt; CANCELLED
  * </pre>
  *
  * Every transition is guarded by the current status, which is what makes the webhook idempotent:

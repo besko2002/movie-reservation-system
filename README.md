@@ -29,25 +29,25 @@ repository — it calls that module's public service.
                 │                                                                       │
   users ──── movies ──── theaters ──── seatreservation ──── tickets ────────────► Stripe
     │           │            │               │                  │
-    └───────────┴────────────┴─── PostgreSQL (one database, Flyway V1–V13) ──────┘
+    └───────────┴────────────┴─── PostgreSQL (one database, Flyway V1–V14) ──────┘
 ```
 
 | Module            | Responsibility |
 | ----------------- | -------------- |
-| `users`           | Register / login → JWT, roles `ADMIN` / `USER`, seeded admin, current profile. |
+| `users`           | Register / login / Google SSO / password reset → JWT, roles `ADMIN` / `USER`, seeded admin, public booking policy config, current profile. |
 | `movies`          | Movies, genres and schedules (showtimes). `end_time` is computed from the movie duration plus a cleaning buffer; overlapping shows in the same hall are rejected. |
 | `theaters`        | Theaters (halls); creating one generates its seat grid (rows × seats per row, `NORMAL` / `VIP`). |
-| `seatreservation` | Seat map per showtime, timed seat holds, and a scheduled sweeper that releases expired holds. |
-| `tickets`         | Checkout through a `PaymentGateway` port (Stripe implementation), signature-verified webhook, cancellation + refund, admin reports. |
-| `security`        | `JwtService`, `JwtAuthenticationFilter`, stateless `SecurityConfig`, production-secret startup guard. |
+| `seatreservation` | Seat map per showtime, live SSE seat-change stream (`SeatStreamBroker`), timed seat holds, Micrometer metrics, and a scheduled sweeper that releases expired holds. |
+| `tickets`         | Multi-phase checkout & cancellation/refund through a `PaymentGateway` port (Stripe calls always run outside DB transactions/locks), signature-verified webhook, server-side ticket filtering, HMAC-SHA256 signed QR passes, atomic staff check-in, admin reports. |
+| `security`        | `JwtService`, `JwtAuthenticationFilter`, stateless `SecurityConfig` with CSP & security headers, `BookingRateLimiter`, production-secret startup guard. |
 | `common`          | `ApiError`, `PageResponse`, exception types and the global exception handler. |
-| `config`          | `OpenApiConfig` (Swagger metadata), `SchedulingConfig`. |
+| `config`          | `OpenApiConfig` (Swagger metadata), `SchedulingConfig`, `SpaWebController`. |
 
 ## Tech stack
 
-Java 21 · Spring Boot 3.5.16 (Web, Data JPA, Validation, Security, Actuator) · Maven (wrapper) ·
-PostgreSQL 16 · Flyway · jjwt 0.12 (HS256) · stripe-java 34.2.0 · springdoc-openapi 2.9 (Swagger UI) ·
-JUnit 5 / Mockito / Testcontainers · Docker & Docker Compose.
+Java 21 · Spring Boot 3.5.16 (Web, Data JPA, Validation, Security, Actuator, Micrometer) · Maven (wrapper) ·
+PostgreSQL 16 · Flyway (V1–V14) · jjwt 0.13 (HS256) · stripe-java 34.2.0 · springdoc-openapi 2.9 (Swagger UI) ·
+Server-Sent Events (`SseEmitter`) · HMAC-SHA256 QR passes · JUnit 5 / Mockito / Testcontainers · k6 · Docker & Docker Compose.
 
 ## Prerequisites
 
@@ -88,12 +88,12 @@ Runs on port 5177 with Vite proxy forwarding `/api` and `/payment` to `http://lo
 #### Screens
 1. **Home**: Now showing movie grid, featured hero, day selector, genre filter chips, and search.
 2. **Movie & Showtimes**: Detailed synopsis, runtime, genre chips, and showtime slots grouped by cinema hall.
-3. **Seat Selection**: Interactive hall seat grid (Standard & VIP seats), real-time hold countdown timer, pricing summary, and Stripe checkout trigger.
-4. **Payment Success**: Webhook-confirmed ticket status polling, entry code, and downloadable/printable cinema ticket voucher.
-5. **My Tickets**: Tabbed ticket management (`Upcoming`, `Past`, `Cancelled & refunded`), with in-app cancellation and automated Stripe refund processing.
+3. **Seat Selection**: Interactive hall seat grid (Standard & VIP seats), live Server-Sent Events (SSE) seat-map updates, real-time hold countdown timer, backend-driven seat limits/currency, and Stripe checkout trigger.
+4. **Payment Success**: Webhook-confirmed ticket status polling, cryptographically signed HMAC-SHA256 QR pass, deterministic verification code, and printable cinema pass.
+5. **My Tickets**: Server-side filtered tabbed ticket management (`Upcoming`, `Past`, `Cancelled & refunded`), signed QR voucher modal with print support, and automated Stripe refund processing.
 6. **Authentication**: Sign in and registration modals/pages with Google Identity Services SSO and email/password.
 7. **Password Recovery**: Self-service 30-minute tokenized password reset (`/forgot-password` and `/reset-password`).
-8. **Staff Admin Console**: Staff-only administration panel (`/admin`) for movies catalogue, genres classification, halls & seating grids, showtimes with bulk scheduler, and business reports (revenue, hall occupancy, tickets ledger).
+8. **Staff Admin Console**: Staff-only administration panel (`/admin`) for movies catalogue, genres classification, halls & seating grids, showtimes with bulk scheduler, business reports (revenue, hall occupancy, tickets ledger), and **Box-Office Check-In Scanner** (`/admin/check-in`).
 
 Screenshots are catalogued under `docs/screenshots/frontend/`:
 - `1-home.png`
@@ -114,8 +114,8 @@ Screenshots are catalogued under `docs/screenshots/frontend/`:
 All color combinations strictly comply with WCAG 2.1 AA (≥ 4.5:1 for standard text, ≥ 3:1 for UI boundaries). Faint secondary text is elevated to `#9298ba` (> 5.5:1 on background `#0b0d16`). Seats feature dual sensory indicators (shape/color + diamond `◆`, checkmark `✓`, clock `⏱`, and cross `✕` symbols) with full screen-reader ARIA labeling. Reduced-motion preferences are honored.
 
 #### Design Scope & Limitations
-- Strict adherence to the backend API: unsupported mock data (star ratings, trailers, coming soon tab, QR codes) is intentionally omitted.
-- Public deployment is out of scope; runs natively or via Docker. Stripe test mode operates with test card `4242 4242 4242 4242`.
+- Strict adherence to the backend API: unsupported mock data (star ratings, trailers, coming soon tab) is intentionally omitted. Digital passes use real server-signed HMAC-SHA256 QR payloads verified at `/api/admin/tickets/check-in`.
+- Stripe test mode operates with test card `4242 4242 4242 4242`.
 
 ### Docker alternatives
 
@@ -136,9 +136,9 @@ JAVA_HOME=$(/usr/libexec/java_home -v 21) ./mvnw spring-boot:run
 - Swagger UI: <http://localhost:8080/swagger-ui.html> · OpenAPI JSON: `/v3/api-docs`
 - Health: <http://localhost:8080/actuator/health>
 
-Flyway migrations `V1`–`V10` run at startup and the admin user is seeded if missing. `V10`
-adds a PostgreSQL exclusion constraint for non-overlapping showtimes; clean up any pre-existing
-overlaps before applying it to a database that predates this fix.
+Flyway migrations `V1`–`V14` run at startup and the admin user is seeded if missing. `V10`
+adds a PostgreSQL exclusion constraint for non-overlapping showtimes, `V13` adds persisted checkout
+attempts, and `V14` adds unique ticket codes and staff check-in audit columns.
 
 ### (b) Everything in Docker
 
@@ -175,7 +175,11 @@ Every setting is an environment variable (`src/main/resources/application.yml` h
 | `JWT_EXPIRATION` | `3600000` | Access-token lifetime in milliseconds (1 hour). |
 | `AUTH_LOGIN_FAILURES` | `5` | Failed logins per IP/email per window; an IP-wide ceiling is also applied. |
 | `AUTH_REGISTRATIONS_PER_IP` | `120` | Registration attempts per remote IP per window. |
-| `AUTH_RATE_WINDOW_SECONDS` | `60` | Per-instance auth limiter window; use a shared edge limiter for multiple replicas. |
+| `AUTH_RATE_WINDOW_SECONDS` | `60` | Per-instance auth and booking limiter window; use a shared edge limiter for multiple replicas. |
+| `BOOKING_SEAT_HOLDS_PER_USER` | `30` | Maximum `POST /api/seat-reservations` calls per authenticated user per window. |
+| `BOOKING_SEAT_HOLDS_PER_IP` | `300` | Maximum `POST /api/seat-reservations` calls per remote IP per window. |
+| `BOOKING_CHECKOUTS_PER_USER` | `20` | Maximum `POST /api/tickets` calls per authenticated user per window. |
+| `BOOKING_CHECKOUTS_PER_IP` | `300` | Maximum `POST /api/tickets` calls per remote IP per window. |
 | `ADMIN_EMAIL` | `admin@cinema.local` | Seeded administrator's email (created at startup when absent). |
 | `ADMIN_PASSWORD` | `Admin@12345` | Seeded administrator's password. |
 | `ADMIN_NAME` | `System Admin` | Seeded administrator's display name. |
@@ -184,6 +188,9 @@ Every setting is an environment variable (`src/main/resources/application.yml` h
 | `STRIPE_CURRENCY` | `usd` | ISO 4217 currency of every Checkout Session and refund. |
 | `TICKET_CANCELLATION_CUTOFF_HOURS` | `2` | A PAID ticket can be cancelled (full refund) only until this many hours before the showtime. |
 | `TICKET_CHECKOUT_MINUTES` | `35` | Payment window: both the Checkout Session's `expires_at` and the extended seat-hold expiry. Stripe accepts 30–1440; outside that range the app fails to start. |
+| `TICKET_PASS_SECRET` | *(empty)* | Optional dedicated HMAC-SHA256 signing secret for QR passes; when blank, derives a domain-separated key from `JWT_SECRET`. |
+| `SSE_TIMEOUT_MS` | `300000` | Timeout in milliseconds for live seat-map SSE connections. |
+| `SSE_HEARTBEAT_MS` | `25000` | Interval in milliseconds for SSE keep-alive heartbeat comments. |
 | `SCHEDULE_BUFFER_MINUTES` | `15` | Cleaning time added after the movie duration when computing a schedule's `end_time`. |
 | `SCHEDULE_ZONE` | `UTC` | Cinema time zone (IANA, e.g. `Africa/Cairo`). The admin panel enters and lists showtimes in this zone, the starting catalogue is planned in it, and it interprets `GET /api/schedules?date=yyyy-MM-dd`. |
 | `RESERVATION_HOLD_MINUTES` | `10` | How long a seat hold stays valid. |
@@ -193,9 +200,9 @@ Every setting is an environment variable (`src/main/resources/application.yml` h
 | `APP_BASE_URL` | `http://localhost:8080` | Absolute base URL used to build Stripe success/cancel return URLs. |
 | `GOOGLE_CLIENT_ID` | *(empty)* | Google OAuth Web Client ID for Google Identity Services token verification. |
 | `RESEND_API_KEY` | *(empty)* | Resend HTTPS API key for sending password reset emails. |
-| `MAIL_FROM` | *(empty)* | Sender address for outgoing emails (e.g. `CineBook <boxoffice@example.com>`). |
+| `MAIL_FROM` | `noreply@cinebook.local` | Sender address for outgoing emails (e.g. `CineBook <boxoffice@example.com>`). |
 
-Configure private settings securely without echoing secrets using `python3 scripts/setup-private-config.py`.
+Copy `.env.example` to `.env` (which is git-ignored) and populate secrets before starting the server.
 
 For deployment, activate `SPRING_PROFILES_ACTIVE=prod`, supply strong `JWT_SECRET`,
 `ADMIN_PASSWORD` and `DB_PASSWORD`, and terminate HTTPS before the API. The `prod` profile
@@ -225,8 +232,12 @@ password: Admin@12345
 
 | Method & path | Auth | Description |
 | ------------- | ---- | ----------- |
+| `GET /api/auth/config` | public | Public auth capabilities (`googleClientId`, `passwordResetEnabled`) plus booking policy (`maxSeatsPerUser`, `cancellationCutoffHours`, `currency`, `holdDurationMinutes`). |
 | `POST /api/auth/register` | public | Create an account (role `USER`) and return a token. |
 | `POST /api/auth/login` | public | Exchange email + password for an access token. |
+| `POST /api/auth/google` | public | Exchange a verified Google Identity Services ID token for a session token. |
+| `POST /api/auth/forgot-password` | public | Dispatch a 30-minute one-time password reset link (anti-enumeration response). |
+| `POST /api/auth/reset-password` | public | Complete password recovery with a one-time reset token. |
 | `POST /api/auth/logout` | USER | Revoke all issued JWTs for this account; sign in again for a new token. |
 | `GET /api/users/me` | USER | Profile of the token owner. |
 
@@ -277,7 +288,8 @@ password: Admin@12345
 | Method & path | Auth | Description |
 | ------------- | ---- | ----------- |
 | `GET /api/schedules/{scheduleId}/seats` | public | Seat map with per-seat price and status `AVAILABLE` / `HELD` / `BOOKED`. |
-| `POST /api/seat-reservations` | USER | Hold seats `{scheduleId, seatIds[]}` for `RESERVATION_HOLD_MINUTES`. |
+| `GET /api/schedules/{scheduleId}/seats/stream` | public | Live Server-Sent Events (`text/event-stream`) feed publishing post-commit `seat-change` events whenever seats are held, released, booked, expired, or cancelled. |
+| `POST /api/seat-reservations` | USER | Hold seats `{scheduleId, seatIds[]}` for `RESERVATION_HOLD_MINUTES` (rate-limited per user and IP). |
 | `GET /api/seat-reservations/me` | USER | The caller's reservations that still occupy a seat. |
 | `DELETE /api/seat-reservations/{id}` | USER | Release one of your own holds (an ADMIN may release any). |
 
@@ -285,17 +297,19 @@ password: Admin@12345
 
 | Method & path | Auth | Description |
 | ------------- | ---- | ----------- |
-| `POST /api/tickets` | USER | Checkout `{scheduleId}` → `PENDING_PAYMENT` ticket + Stripe `checkoutUrl`. Idempotent per (user, schedule), including simultaneous requests: `201` when created, `200` when an existing pending ticket is returned; `409` after the showtime starts. `503` when Stripe is not configured. |
-| `GET /api/tickets/me?page=&size=` | USER | Paginated tickets, newest first (default 20; maximum 100). Returns a page envelope. |
+| `POST /api/tickets` | USER | Checkout `{scheduleId}` → `PENDING_PAYMENT` ticket + Stripe `checkoutUrl`. Idempotent per (user, schedule), including simultaneous requests: `201` when created, `200` when an existing pending ticket is returned; `409` after the showtime starts; `429` if rate-limited; `503` when Stripe is not configured. |
+| `GET /api/tickets/me?filter=&page=&size=` | USER | Server-side filtered, paginated tickets, newest first (`filter`: `ALL`, `UPCOMING`, `PAST`, `CANCELLED`; default `ALL`, size default 20, max 100). |
 | `GET /api/tickets/{id}` | USER | One ticket (your own; an ADMIN may read any). |
-| `DELETE /api/tickets/{id}` | USER | Cancel a ticket; a pending one also expires its Stripe page, a PAID one is refunded in full if the cutoff has not passed. A payment that still lands after cancellation is refunded by the webhook. |
+| `GET /api/tickets/{id}/pass` | USER | Cryptographically signed HMAC-SHA256 QR pass (`v1.<ticketId>.<ticketCode>.<hmac>`), deterministic verification code, and pass metadata for a `PAID` ticket. |
+| `DELETE /api/tickets/{id}` | USER | Cancel a ticket; a pending one expires its Stripe page post-commit, a PAID one is refunded outside DB locks if the cutoff has not passed. A payment that still lands after cancellation is refunded by the webhook. |
 | `POST /api/payments/stripe/webhook` | Stripe signature | Webhook deliveries; public route, authenticated by the `Stripe-Signature` header. |
 | `GET /payment/success`, `/payment/cancel` | public | Non-sensitive browser return pages; the verified webhook, not the redirect, confirms payment. |
 
-### Admin reports (`tickets`)
+### Admin reports & check-in (`tickets`)
 
 | Method & path | Auth | Description |
 | ------------- | ---- | ----------- |
+| `POST /api/admin/tickets/check-in` | ADMIN | Verify a signed QR payload (`qrPayload`) in constant time or look up a manual `ticketCode`, validate `PAID` status, and atomically record check-in (`409` on replay/unpaid/cancelled). |
 | `GET /api/admin/tickets?status=&scheduleId=&userId=&page=&size=` | ADMIN | Every ticket, newest first. |
 | `GET /api/admin/reports/revenue?from=&to=` | ADMIN | Gross captures by payment time, refund deltas by refund time, net = gross − refunds. Multiple currencies in one window are rejected rather than summed. |
 | `GET /api/admin/reports/occupancy/{scheduleId}` | ADMIN | How full one showtime is. |
@@ -305,6 +319,7 @@ password: Admin@12345
 | Method & path | Auth | Description |
 | ------------- | ---- | ----------- |
 | `GET /actuator/health` | public | Liveness/readiness (`{"status":"UP"}`); used by the container `HEALTHCHECK`. |
+| `GET /actuator/metrics` | ADMIN | Micrometer metrics registry (`cinema.seat.holds`, `cinema.seat.conflicts`, `cinema.seat.hold.duration`, `cinema.tickets.paid`, `cinema.tickets.checked_in`, `cinema.tickets.refunded`, `cinema.tickets.checkout.duration`). |
 | `GET /swagger-ui.html` | public in development | Swagger UI (disabled with the `prod` profile). |
 | `GET /v3/api-docs` | public in development | OpenAPI 3 document (disabled with the `prod` profile). |
 
@@ -398,12 +413,61 @@ curl -s -X DELETE "$BASE/api/tickets/7" -H "Authorization: Bearer $TOKEN"   # fu
 If nothing is paid before the deadline, the expiry sweeper releases the holds and the seats become
 available again.
 
-## Checkout transaction boundaries
+## Payment & refund transaction boundaries
 
-Checkout commits the ticket, seat holds, and a provider attempt before calling Stripe. A timeout
-retries the saved parameters with the same idempotency key. If Stripe explicitly rejects the
-expired creation window, a short transaction replaces the attempt and extends the existing seat
-holds. A separate transaction records the returned session only while the ticket is still pending.
+No external Stripe network call ever executes inside a `@Transactional` boundary or while holding a
+`PESSIMISTIC_WRITE` row lock:
+
+- **Checkout (`POST /api/tickets`)**: Phase 1 commits the ticket, extended seat holds, and a
+  persisted checkout attempt before calling Stripe. Phase 2 creates/retrieves the hosted session
+  outside any transaction with the persisted idempotency key. Phase 3 records the session only
+  while the ticket is still `PENDING_PAYMENT`.
+- **Cancellation & refunds (`DELETE /api/tickets/{id}`)**: For pending tickets, Phase 1 cancels the
+  ticket and releases seats, and Phase 2 expires the hosted Stripe session post-commit. For paid
+  tickets, Phase 1 validates ownership, cutoff, and remaining refundable amount under a short row
+  lock; Phase 2 calls `paymentGateway.refund(...)` with a stable idempotency key outside any DB
+  transaction/lock; Phase 3 re-locks the row, records the refund ledger entry, marks the ticket
+  `REFUNDED`, and releases its seats.
+- **Compensating webhook refunds**: Late payments for cancelled/expired tickets, mismatched
+  amounts, or lost seat holds follow the same 3-phase `TransactionTemplate` split so slow Stripe
+  refund API calls never hold PostgreSQL connections or row locks.
+
+## Observability & concurrency benchmarks
+
+### Micrometer metrics & Prometheus
+
+Domain metrics are instrumented via Micrometer (`cinema.seat.holds`, `cinema.seat.conflicts`,
+`cinema.seat.hold.duration`, `cinema.tickets.paid`, `cinema.tickets.checked_in`,
+`cinema.tickets.refunded`, `cinema.tickets.checkout.duration`) and exposed at `/actuator/metrics`
+for authenticated `ADMIN` callers. To export Prometheus text format in production, add
+`io.micrometer:micrometer-registry-prometheus` and configure Prometheus with a bearer token against
+`/actuator/prometheus`:
+
+```yaml
+scrape_configs:
+  - job_name: 'movie-reservation-system'
+    metrics_path: '/actuator/prometheus'
+    bearer_token_file: '/etc/prometheus/admin-jwt.token'
+    static_configs:
+      - targets: ['movie-reservation-system:8080']
+```
+
+### Reproducible 200-VU seat-race benchmark (`k6`)
+
+Verify zero double-bookings and measure p95/p99 latency under 200 simultaneous virtual users racing
+for the exact same seat:
+
+```bash
+# Start the API with local benchmark IP ceilings
+AUTH_REGISTRATIONS_PER_IP=500 BOOKING_SEAT_HOLDS_PER_IP=500 ./mvnw spring-boot:run
+
+# Run the 200-VU concurrency race
+k6 run benchmarks/k6/seat-race.js
+```
+
+The benchmark asserts `race_winners == 1`, `unexpected_statuses == 0`, `p(95) < 500ms`,
+`p(99) < 1000ms`, and confirms via `/api/admin/reports/occupancy/{scheduleId}` that exactly one
+seat is held.
 
 ## How double booking is prevented
 
@@ -480,7 +544,9 @@ movie-reservation-system/
 ├── .dockerignore
 ├── docker-compose.yml          # postgres (always) + app (profile "app")
 ├── .env.example                # every environment variable with a safe placeholder
+├── benchmarks/k6/seat-race.js  # reproducible 200-VU concurrent seat-race k6 benchmark
 ├── docs/architecture.md        # module boundaries, booking flow, and database guarantees
+├── frontend/                   # React 18 + TypeScript + Vite + Vitest customer & admin SPA
 ├── README.md
 ├── mvnw, mvnw.cmd, .mvn/       # Maven wrapper
 ├── pom.xml
@@ -489,16 +555,16 @@ movie-reservation-system/
     │   ├── java/com/example/moviereservation
     │   │   ├── MovieReservationSystemApplication.java
     │   │   ├── common/             # ApiError, PageResponse, exceptions, global handler
-    │   │   ├── config/             # OpenApiConfig, SchedulingConfig
+    │   │   ├── config/             # OpenApiConfig, SchedulingConfig, SpaWebController
     │   │   ├── movies/             # movies, genres, schedules
-    │   │   ├── seatreservation/    # seat map, holds, expiry sweeper
-    │   │   ├── security/           # JwtService, JwtAuthenticationFilter, SecurityConfig
+    │   │   ├── seatreservation/    # seat map, live SSE broker, holds, expiry sweeper
+    │   │   ├── security/           # JwtService, SecurityConfig + CSP, BookingRateLimiter
     │   │   ├── theaters/           # theaters + seat generation
-    │   │   ├── tickets/            # checkout, Stripe gateway, webhook, refunds, reports
-    │   │   └── users/              # register/login, profile, admin seeding
+    │   │   ├── tickets/            # checkout, Stripe gateway, webhook, refunds, QR passes, check-in, reports
+    │   │   └── users/              # register/login/Google/reset, public policy config, admin seeding
     │   └── resources
     │       ├── application.yml
-    │       └── db/migration/       # V1__baseline … V10__prevent_schedule_overlaps
+    │       └── db/migration/       # V1__baseline … V14__ticket_check_in
     └── test/java/com/example/moviereservation
         ├── TestcontainersConfiguration.java   # shared PostgreSQL 16 container
         ├── ApiDocsTest.java, ApplicationContextAndFlywayTest.java
@@ -507,7 +573,7 @@ movie-reservation-system/
 
 ## License
 
-Apache License 2.0.
+MIT License — see [LICENSE](LICENSE).
 
 ### Stripe staging checklist
 

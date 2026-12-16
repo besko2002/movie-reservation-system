@@ -16,6 +16,7 @@ import { AdminGenresPage } from './pages/admin/AdminGenresPage';
 import { AdminHallsPage } from './pages/admin/AdminHallsPage';
 import { AdminShowtimesPage } from './pages/admin/AdminShowtimesPage';
 import { AdminReportsPage } from './pages/admin/AdminReportsPage';
+import { AdminCheckInPage } from './pages/admin/AdminCheckInPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 
 export function App(): React.JSX.Element {
@@ -71,6 +72,14 @@ export function App(): React.JSX.Element {
         element={
           <AdminGuard>
             <AdminReportsPage />
+          </AdminGuard>
+        }
+      />
+      <Route
+        path="/admin/check-in"
+        element={
+          <AdminGuard>
+            <AdminCheckInPage />
           </AdminGuard>
         }
       />

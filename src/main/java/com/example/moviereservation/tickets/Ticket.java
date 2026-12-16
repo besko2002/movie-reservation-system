@@ -66,17 +66,32 @@ public class Ticket {
     @Column(name = "cancelled_at")
     private OffsetDateTime cancelledAt;
 
+    /** Unique human-readable code embedded in cryptographically signed QR passes. */
+    @Column(name = "ticket_code", length = 32, unique = true)
+    private String ticketCode;
+
+    @Column(name = "checked_in_at")
+    private OffsetDateTime checkedInAt;
+
+    @Column(name = "checked_in_by")
+    private Long checkedInBy;
+
     protected Ticket() {
         // for JPA
     }
 
     /** Creates a ticket that waits for its payment. */
     Ticket(Long userId, Long scheduleId, BigDecimal totalPrice, String currency) {
+        this(userId, scheduleId, totalPrice, currency, null);
+    }
+
+    Ticket(Long userId, Long scheduleId, BigDecimal totalPrice, String currency, String ticketCode) {
         this.userId = userId;
         this.scheduleId = scheduleId;
         this.totalPrice = totalPrice;
         this.currency = currency;
         this.status = TicketStatus.PENDING_PAYMENT;
+        this.ticketCode = ticketCode;
     }
 
     @PrePersist
@@ -118,6 +133,15 @@ public class Ticket {
     void markRefunded(OffsetDateTime cancelledAt) {
         this.status = TicketStatus.REFUNDED;
         this.cancelledAt = cancelledAt;
+    }
+
+    void markCheckedIn(Long staffUserId, OffsetDateTime checkedInAt) {
+        this.checkedInBy = staffUserId;
+        this.checkedInAt = checkedInAt;
+    }
+
+    boolean isCheckedIn() {
+        return this.checkedInAt != null;
     }
 
     public Long getId() {
@@ -170,5 +194,21 @@ public class Ticket {
 
     public OffsetDateTime getCancelledAt() {
         return cancelledAt;
+    }
+
+    public String getTicketCode() {
+        return ticketCode;
+    }
+
+    void setTicketCode(String ticketCode) {
+        this.ticketCode = ticketCode;
+    }
+
+    public OffsetDateTime getCheckedInAt() {
+        return checkedInAt;
+    }
+
+    public Long getCheckedInBy() {
+        return checkedInBy;
     }
 }

@@ -2,12 +2,14 @@ package com.example.moviereservation.seatreservation;
 
 import com.example.moviereservation.common.ApiError;
 import com.example.moviereservation.security.AuthenticatedUser;
+import com.example.moviereservation.security.BookingRateLimiter;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -39,9 +41,12 @@ public class SeatReservationController {
     private static final String ADMIN_ROLE = "ADMIN";
 
     private final SeatReservationService seatReservationService;
+    private final BookingRateLimiter bookingRateLimiter;
 
-    public SeatReservationController(SeatReservationService seatReservationService) {
+    public SeatReservationController(SeatReservationService seatReservationService,
+                                     BookingRateLimiter bookingRateLimiter) {
         this.seatReservationService = seatReservationService;
+        this.bookingRateLimiter = bookingRateLimiter;
     }
 
     @PostMapping
@@ -60,10 +65,14 @@ public class SeatReservationController {
             @ApiResponse(responseCode = "404", description = "Unknown schedule",
                     content = @Content(schema = @Schema(implementation = ApiError.class))),
             @ApiResponse(responseCode = "409", description = "At least one seat is already held or booked",
+                    content = @Content(schema = @Schema(implementation = ApiError.class))),
+            @ApiResponse(responseCode = "429", description = "Too many seat reservation attempts",
                     content = @Content(schema = @Schema(implementation = ApiError.class)))
     })
     public ResponseEntity<SeatHoldDto> hold(@AuthenticationPrincipal AuthenticatedUser principal,
-                                            @Valid @RequestBody HoldSeatsRequest request) {
+                                            @Valid @RequestBody HoldSeatsRequest request,
+                                            HttpServletRequest servletRequest) {
+        bookingRateLimiter.checkSeatHold(principal.id(), servletRequest.getRemoteAddr());
         SeatHoldDto hold = seatReservationService.holdSeats(principal.id(), request);
         URI location = ServletUriComponentsBuilder.fromCurrentRequest()
                 .path("/{id}")

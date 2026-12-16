@@ -2,6 +2,8 @@ import type { SeatType } from './seat';
 
 export type TicketStatus = 'PENDING_PAYMENT' | 'PAID' | 'CANCELLED' | 'REFUNDED' | 'EXPIRED';
 
+export type TicketFilterParam = 'ALL' | 'UPCOMING' | 'PAST' | 'CANCELLED';
+
 export interface TicketCheckoutResponse {
   ticketId: number;
   status: TicketStatus;
@@ -30,4 +32,35 @@ export interface TicketDto {
   seats: TicketSeatDto[];
   paidAt: string | null;
   cancelledAt: string | null;
+  ticketCode?: string | null;
+  checkedInAt?: string | null;
+}
+
+export interface TicketPassDto {
+  ticketId: number;
+  ticketCode: string;
+  verificationCode: string;
+  qrPayload: string;
+  movieTitle: string;
+  theaterName: string;
+  scheduleStartTime: string;
+  status: TicketStatus;
+  totalPrice: number;
+  currency: string;
+  seats: TicketSeatDto[];
+  paidAt: string | null;
+  checkedInAt: string | null;
+}
+
+export interface TicketCheckInResponse {
+  ticketId: number;
+  ticketCode: string;
+  movieTitle: string;
+  theaterName: string;
+  scheduleStartTime: string;
+  seatCount: number;
+  seats: TicketSeatDto[];
+  checkedInAt: string;
+  checkedInBy: number;
+  verifiedBySignature: boolean;
 }

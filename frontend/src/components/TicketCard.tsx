@@ -9,6 +9,7 @@ interface TicketCardProps {
   onPay?: (ticket: TicketDto) => void;
   onViewVoucher?: (ticket: TicketDto) => void;
   isCancelling?: boolean;
+  cancellationCutoffHours?: number;
 }
 
 export function TicketCard({
@@ -17,6 +18,7 @@ export function TicketCard({
   onPay,
   onViewVoucher,
   isCancelling = false,
+  cancellationCutoffHours = 2,
 }: TicketCardProps): React.JSX.Element {
   const seatsString = ticket.seats.map((s) => `${s.rowLabel}${s.seatNumber}`).join(' · ');
   const colorIndex = (ticket.id % 4) + 1;
@@ -27,8 +29,8 @@ export function TicketCard({
   const isCancelled = ticket.status === 'CANCELLED';
   const isExpired = ticket.status === 'EXPIRED';
 
-  const pastCutoff = isPastCutoff(ticket.scheduleStartTime);
-  const cutoffText = formatCancellationCutoff(ticket.scheduleStartTime);
+  const pastCutoff = isPastCutoff(ticket.scheduleStartTime, cancellationCutoffHours);
+  const cutoffText = formatCancellationCutoff(ticket.scheduleStartTime, cancellationCutoffHours);
 
   return (
     <article className="ticket-row" aria-labelledby={`ticket-title-${ticket.id}`}>
@@ -41,6 +43,11 @@ export function TicketCard({
         <div className="ticket-main-info">
           <div className="ticket-status-pill">
             {isPaid && <span className="badge b-paid">● PAID</span>}
+            {isPaid && ticket.checkedInAt && (
+              <span className="badge" style={{ background: 'var(--ink)', color: 'var(--bulb)', marginLeft: '6px' }}>
+                ✓ CHECKED IN
+              </span>
+            )}
             {isPending && <span className="badge b-pend">● AWAITING PAYMENT</span>}
             {isRefunded && <span className="badge b-ref">● REFUNDED</span>}
             {isCancelled && <span className="badge b-ref">● CANCELLED</span>}
@@ -82,7 +89,11 @@ export function TicketCard({
                   className="btn btn-compact btn-danger"
                   disabled={isCancelling || pastCutoff}
                   onClick={() => onCancel(ticket.id)}
-                  title={pastCutoff ? 'Cutoff has passed (within 2 hours of show)' : `Refundable until ${cutoffText}`}
+                  title={
+                    pastCutoff
+                      ? `Cutoff has passed (within ${cancellationCutoffHours} hours of show)`
+                      : `Refundable until ${cutoffText}`
+                  }
                 >
                   {isCancelling ? 'Processing...' : 'Cancel & refund'}
                 </button>

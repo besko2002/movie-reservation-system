@@ -14,6 +14,7 @@ import io.swagger.v3.oas.annotations.security.SecurityRequirements;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -33,24 +34,40 @@ public class AuthController {
     private final AuthRateLimiter rateLimiter;
     private final GoogleTokenVerifier googleTokenVerifier;
     private final PasswordResetService passwordResetService;
+    private final int maxSeatsPerUser;
+    private final int cancellationCutoffHours;
+    private final String currency;
+    private final int holdDurationMinutes;
 
     public AuthController(UserService userService,
                           AuthRateLimiter rateLimiter,
                           GoogleTokenVerifier googleTokenVerifier,
-                          PasswordResetService passwordResetService) {
+                          PasswordResetService passwordResetService,
+                          @Value("${app.reservation.max-seats-per-user:8}") int maxSeatsPerUser,
+                          @Value("${app.ticket.cancellation-cutoff-hours:2}") int cancellationCutoffHours,
+                          @Value("${app.stripe.currency:usd}") String currency,
+                          @Value("${app.reservation.hold-minutes:10}") int holdDurationMinutes) {
         this.userService = userService;
         this.rateLimiter = rateLimiter;
         this.googleTokenVerifier = googleTokenVerifier;
         this.passwordResetService = passwordResetService;
+        this.maxSeatsPerUser = maxSeatsPerUser;
+        this.cancellationCutoffHours = cancellationCutoffHours;
+        this.currency = currency.toLowerCase(java.util.Locale.ROOT);
+        this.holdDurationMinutes = holdDurationMinutes;
     }
 
     @GetMapping("/config")
     @SecurityRequirements
-    @Operation(summary = "Get public auth capabilities (Google sign-in client ID, password reset availability)")
+    @Operation(summary = "Get public auth capabilities and booking policy config")
     public ResponseEntity<AuthConfigResponse> getConfig() {
         return ResponseEntity.ok(new AuthConfigResponse(
                 googleTokenVerifier.getClientId(),
-                passwordResetService.isPasswordResetConfigured()
+                passwordResetService.isPasswordResetConfigured(),
+                maxSeatsPerUser,
+                cancellationCutoffHours,
+                currency,
+                holdDurationMinutes
         ));
     }
 

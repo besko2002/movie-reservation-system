@@ -12,11 +12,32 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy;
+import org.springframework.security.web.header.writers.StaticHeadersWriter;
 
 /** Stateless JWT security: no sessions, no form login, no HTTP basic. */
 @Configuration
 @EnableMethodSecurity
 public class SecurityConfig {
+
+    /**
+     * Content-Security-Policy protecting the SPA and API against XSS and clickjacking while
+     * permitting Google Identity Services, bundled fonts/posters, SSE streams, and Stripe Checkout.
+     */
+    static final String CONTENT_SECURITY_POLICY =
+            "default-src 'self'; "
+                    + "script-src 'self' https://accounts.google.com/gsi/client; "
+                    + "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; "
+                    + "img-src 'self' data: https:; "
+                    + "font-src 'self' data:; "
+                    + "connect-src 'self' https://accounts.google.com; "
+                    + "frame-src 'self' https://accounts.google.com https://checkout.stripe.com; "
+                    + "frame-ancestors 'none'; "
+                    + "base-uri 'self'; "
+                    + "form-action 'self' https://checkout.stripe.com";
+
+    static final String PERMISSIONS_POLICY =
+            "camera=(self), microphone=(), geolocation=(), payment=(self)";
 
     /** Endpoints reachable without a token. */
     private static final String[] PUBLIC_GET_PATHS = {
@@ -81,12 +102,22 @@ public class SecurityConfig {
                 .logout(logout -> logout.disable())
                 .anonymous(Customizer.withDefaults())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .headers(headers -> headers
+                        .contentSecurityPolicy(csp -> csp.policyDirectives(CONTENT_SECURITY_POLICY))
+                        .frameOptions(frame -> frame.deny())
+                        .contentTypeOptions(Customizer.withDefaults())
+                        .referrerPolicy(ref -> ref.policy(ReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN))
+                        .httpStrictTransportSecurity(hsts -> hsts
+                                .includeSubDomains(true)
+                                .maxAgeInSeconds(31_536_000L))
+                        .addHeaderWriter(new StaticHeadersWriter("Permissions-Policy", PERMISSIONS_POLICY)))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_PATHS).permitAll()
                         // Stripe calls the webhook with its own signature, not with a JWT (phase 7).
                         .requestMatchers(HttpMethod.POST, "/api/payments/stripe/webhook").permitAll()
                         .requestMatchers(HttpMethod.GET, PUBLIC_GET_PATHS).permitAll()
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                        .requestMatchers("/actuator/metrics", "/actuator/metrics/**").hasRole("ADMIN")
                         // Allow frontend SPA and static assets to be served on non-API/non-actuator GET/HEAD requests (e.g. /foo, /assets/...)
                         .requestMatchers(request -> {
                             String method = request.getMethod();

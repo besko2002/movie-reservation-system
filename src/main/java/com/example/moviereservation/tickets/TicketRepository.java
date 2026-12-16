@@ -11,6 +11,7 @@ import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -26,6 +27,25 @@ interface TicketRepository extends JpaRepository<Ticket, Long>, JpaSpecification
 
     /** "My tickets", newest first. */
     Page<Ticket> findByUserId(Long userId, Pageable pageable);
+
+    /** "My tickets" filtered by status set (e.g. CANCELLED/REFUNDED/EXPIRED). */
+    Page<Ticket> findByUserIdAndStatusIn(Long userId, Collection<TicketStatus> statuses, Pageable pageable);
+
+    /** "My tickets" filtered by status set and matching schedule ids (UPCOMING / PAST). */
+    Page<Ticket> findByUserIdAndStatusInAndScheduleIdIn(Long userId,
+                                                        Collection<TicketStatus> statuses,
+                                                        Collection<Long> scheduleIds,
+                                                        Pageable pageable);
+
+    /** Distinct schedule ids for a user's active tickets, resolved via {@code ScheduleService}. */
+    @Query("select distinct t.scheduleId from Ticket t where t.userId = :userId and t.status in :statuses")
+    List<Long> findDistinctScheduleIdsByUserIdAndStatusIn(@Param("userId") Long userId,
+                                                          @Param("statuses") Collection<TicketStatus> statuses);
+
+    /** Locked lookup by unique pass code for atomic staff check-in. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select t from Ticket t where t.ticketCode = :ticketCode")
+    Optional<Ticket> findByTicketCodeForUpdate(@Param("ticketCode") String ticketCode);
 
     /** The checkout idempotency lookup: does this user already wait for a payment here? */
     Optional<Ticket> findFirstByUserIdAndScheduleIdAndStatusOrderByIdDesc(Long userId,

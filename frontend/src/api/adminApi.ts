@@ -2,6 +2,7 @@ import { request } from './client';
 import type { PageResponse } from '../types/api';
 import type { GenreDto, MovieDto } from '../types/movie';
 import type { ScheduleSummary } from '../types/schedule';
+import type { TicketCheckInResponse } from '../types/ticket';
 import type {
   AdminTicket,
   CreateMoviePayload,
@@ -17,13 +18,24 @@ import type {
 export interface AuthConfig {
   googleClientId?: string | null;
   passwordResetEnabled: boolean;
+  maxSeatsPerUser?: number;
+  cancellationCutoffHours?: number;
+  currency?: string;
+  holdDurationMinutes?: number;
 }
 
 export async function getAuthConfig(): Promise<AuthConfig> {
   try {
     return await request<AuthConfig>('/api/auth/config');
   } catch {
-    return { googleClientId: null, passwordResetEnabled: false };
+    return {
+      googleClientId: null,
+      passwordResetEnabled: false,
+      maxSeatsPerUser: 8,
+      cancellationCutoffHours: 2,
+      currency: 'usd',
+      holdDurationMinutes: 10,
+    };
   }
 }
 
@@ -145,4 +157,18 @@ export async function getAdminTickets(
 
   const q = search.toString();
   return request<PageResponse<AdminTicket>>(`/api/admin/tickets${q ? `?${q}` : ''}`);
+}
+
+export interface CheckInTicketPayload {
+  qrPayload?: string;
+  ticketCode?: string;
+}
+
+export async function checkInTicket(
+  payload: CheckInTicketPayload,
+): Promise<TicketCheckInResponse> {
+  return request<TicketCheckInResponse>('/api/admin/tickets/check-in', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }

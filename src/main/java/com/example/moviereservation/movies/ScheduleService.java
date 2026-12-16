@@ -26,6 +26,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -187,6 +188,26 @@ public class ScheduleService {
     @Transactional(readOnly = true)
     public OffsetDateTime getStartTime(Long id) {
         return requireSchedule(id).getStartTime();
+    }
+
+    /**
+     * Batch-resolves start times for the given schedule ids in a single query, allowing other
+     * modules (such as server-side ticket filtering in {@code tickets}) to classify schedules
+     * without joining {@code movie_schedules}.
+     *
+     * @param scheduleIds schedule ids to resolve; {@code null} or empty returns an empty map
+     * @return map of schedule id to its {@code startTime}
+     */
+    @Transactional(readOnly = true)
+    public Map<Long, OffsetDateTime> getStartTimes(Collection<Long> scheduleIds) {
+        if (scheduleIds == null || scheduleIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, OffsetDateTime> result = new HashMap<>();
+        for (MovieSchedule schedule : scheduleRepository.findAllById(scheduleIds)) {
+            result.put(schedule.getId(), schedule.getStartTime());
+        }
+        return result;
     }
 
     /**

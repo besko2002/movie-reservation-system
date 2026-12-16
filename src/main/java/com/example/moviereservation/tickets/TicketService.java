@@ -1,5 +1,6 @@
 package com.example.moviereservation.tickets;
 
+import com.example.moviereservation.common.BadRequestException;
 import com.example.moviereservation.common.ConflictException;
 import com.example.moviereservation.common.PageResponse;
 import com.example.moviereservation.common.ResourceNotFoundException;
@@ -8,15 +9,21 @@ import com.example.moviereservation.movies.ScheduleDto;
 import com.example.moviereservation.movies.ScheduleService;
 import com.example.moviereservation.seatreservation.SeatReservationDto;
 import com.example.moviereservation.seatreservation.SeatReservationService;
+import com.example.moviereservation.seatreservation.SeatStreamBroker;
 import com.example.moviereservation.theaters.SeatDto;
 import com.example.moviereservation.theaters.TheaterService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
@@ -31,12 +38,15 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Currency;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -104,16 +114,28 @@ public class TicketService {
     public static final int DEFAULT_PAGE_SIZE = 20;
     public static final int MAX_PAGE_SIZE = 100;
 
+    private static final Set<TicketStatus> ACTIVE_FILTER_STATUSES =
+            EnumSet.of(TicketStatus.PENDING_PAYMENT, TicketStatus.PAID);
+    private static final Set<TicketStatus> CANCELLED_FILTER_STATUSES =
+            EnumSet.of(TicketStatus.CANCELLED, TicketStatus.REFUNDED, TicketStatus.EXPIRED);
+
     private final TicketRepository ticketRepository;
     private final TicketRefundRepository refundRepository;
     private final CheckoutAttemptRepository checkoutAttemptRepository;
     private final SeatReservationService seatReservationService;
+    private final SeatStreamBroker seatStreamBroker;
     private final ScheduleService scheduleService;
     private final TheaterService theaterService;
     private final PaymentGateway paymentGateway;
     private final TicketCheckoutWindow checkoutWindow;
+    private final TicketPassService ticketPassService;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
+    private final MeterRegistry meterRegistry;
+    private final Counter ticketsCheckedInCounter;
+    private final Counter ticketsRefundedCounter;
+    private final Counter ticketsPaidCounter;
+    private final Timer checkoutTimer;
 
     private final String currency;
     private final int cancellationCutoffHours;
@@ -122,25 +144,51 @@ public class TicketService {
                          TicketRefundRepository refundRepository,
                          CheckoutAttemptRepository checkoutAttemptRepository,
                          SeatReservationService seatReservationService,
+                         SeatStreamBroker seatStreamBroker,
                          ScheduleService scheduleService,
                          TheaterService theaterService,
                          PaymentGateway paymentGateway,
                          TicketCheckoutWindow checkoutWindow,
+                         TicketPassService ticketPassService,
                          ObjectMapper objectMapper,
                          PlatformTransactionManager transactionManager,
+                         ObjectProvider<MeterRegistry> meterRegistryProvider,
                          @Value("${app.stripe.currency}") String currency,
                          @Value("${app.ticket.cancellation-cutoff-hours}") int cancellationCutoffHours) {
         this.ticketRepository = ticketRepository;
         this.refundRepository = refundRepository;
         this.checkoutAttemptRepository = checkoutAttemptRepository;
         this.seatReservationService = seatReservationService;
+        this.seatStreamBroker = seatStreamBroker;
         this.scheduleService = scheduleService;
         this.theaterService = theaterService;
         this.paymentGateway = paymentGateway;
         this.checkoutWindow = checkoutWindow;
+        this.ticketPassService = ticketPassService;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
-        this.currency = currency.toLowerCase();
+        this.meterRegistry = meterRegistryProvider.getIfAvailable();
+        this.ticketsCheckedInCounter = meterRegistry != null
+                ? Counter.builder("cinema.tickets.checked_in")
+                        .description("Total tickets checked in by staff")
+                        .register(meterRegistry)
+                : null;
+        this.ticketsRefundedCounter = meterRegistry != null
+                ? Counter.builder("cinema.tickets.refunded")
+                        .description("Total tickets refunded")
+                        .register(meterRegistry)
+                : null;
+        this.ticketsPaidCounter = meterRegistry != null
+                ? Counter.builder("cinema.tickets.paid")
+                        .description("Total tickets confirmed as paid")
+                        .register(meterRegistry)
+                : null;
+        this.checkoutTimer = meterRegistry != null
+                ? Timer.builder("cinema.tickets.checkout.duration")
+                        .description("End-to-end latency of ticket checkout")
+                        .register(meterRegistry)
+                : null;
+        this.currency = currency.toLowerCase(Locale.ROOT);
         this.cancellationCutoffHours = cancellationCutoffHours;
     }
 
@@ -174,6 +222,17 @@ public class TicketService {
      *                                   provider is configured or it cannot be reached
      */
     public TicketCheckoutResult checkout(Long userId, CreateTicketRequest request) {
+        Timer.Sample sample = meterRegistry != null ? Timer.start(meterRegistry) : null;
+        try {
+            return executeCheckout(userId, request);
+        } finally {
+            if (sample != null && checkoutTimer != null) {
+                sample.stop(checkoutTimer);
+            }
+        }
+    }
+
+    private TicketCheckoutResult executeCheckout(Long userId, CreateTicketRequest request) {
         if (!paymentGateway.isEnabled()) {
             throw new ServiceUnavailableException(
                     "Online payment is not configured on this server; ticket checkout and refunds are unavailable");
@@ -355,7 +414,8 @@ public class TicketService {
                                             List<SeatReservationDto> held,
                                             String sessionToExpire) {
         BigDecimal total = seatReservationService.totalPriceOf(held);
-        Ticket ticket = ticketRepository.saveAndFlush(new Ticket(userId, scheduleId, total, currency));
+        Ticket ticket = ticketRepository.saveAndFlush(new Ticket(
+                userId, scheduleId, total, currency, ticketPassService.generateTicketCode()));
 
         // Bind exactly the priced holds to this ticket and align their expiry with the payment page.
         // Normalize to UTC so the value stored in the attempt payload and the value sent on a retry
@@ -494,11 +554,207 @@ public class TicketService {
      */
     @Transactional(readOnly = true)
     public PageResponse<TicketDto> listMyTickets(Long userId, Integer page, Integer size) {
-        Page<Ticket> tickets = ticketRepository.findByUserId(userId, PageRequest.of(
+        return listMyTickets(userId, null, page, size);
+    }
+
+    /**
+     * Server-side filtered listing of the caller's tickets, newest first.
+     *
+     * @param userId caller
+     * @param filter optional filter: {@code ALL} (default), {@code UPCOMING}, {@code PAST}, or
+     *               {@code CANCELLED} (case-insensitive)
+     * @param page   zero-based page index
+     * @param size   page size clamped to {@value #MAX_PAGE_SIZE}
+     * @return filtered page of tickets with seats
+     * @throws BadRequestException when {@code filter} is not one of the supported values
+     */
+    @Transactional(readOnly = true)
+    public PageResponse<TicketDto> listMyTickets(Long userId, String filter, Integer page, Integer size) {
+        String normalizedFilter = parseTicketFilter(filter);
+        Pageable pageable = PageRequest.of(
                 page == null || page < 0 ? 0 : page,
                 size == null || size < 1 ? DEFAULT_PAGE_SIZE : Math.min(size, MAX_PAGE_SIZE),
-                Sort.by(Sort.Order.desc("id"))));
+                Sort.by(Sort.Order.desc("id")));
+
+        Page<Ticket> tickets = switch (normalizedFilter) {
+            case "ALL" -> ticketRepository.findByUserId(userId, pageable);
+            case "CANCELLED" -> ticketRepository.findByUserIdAndStatusIn(
+                    userId, CANCELLED_FILTER_STATUSES, pageable);
+            case "UPCOMING", "PAST" -> findMyTicketsByTimeWindow(
+                    userId, "UPCOMING".equals(normalizedFilter), pageable);
+            default -> throw new BadRequestException(
+                    "Unknown ticket filter '%s'; allowed: [ALL, UPCOMING, PAST, CANCELLED]".formatted(filter));
+        };
         return PageResponse.of(tickets, toDtos(tickets.getContent()));
+    }
+
+    private Page<Ticket> findMyTicketsByTimeWindow(Long userId, boolean upcoming, Pageable pageable) {
+        List<Long> candidateSchedules = ticketRepository.findDistinctScheduleIdsByUserIdAndStatusIn(
+                userId, ACTIVE_FILTER_STATUSES);
+        if (candidateSchedules.isEmpty()) {
+            return Page.empty(pageable);
+        }
+        Map<Long, OffsetDateTime> startTimes = scheduleService.getStartTimes(candidateSchedules);
+        OffsetDateTime now = OffsetDateTime.now();
+        List<Long> matchingSchedules = candidateSchedules.stream()
+                .filter(scheduleId -> {
+                    OffsetDateTime start = startTimes.get(scheduleId);
+                    if (start == null) {
+                        return false;
+                    }
+                    return upcoming ? !start.isBefore(now) : start.isBefore(now);
+                })
+                .toList();
+        if (matchingSchedules.isEmpty()) {
+            return Page.empty(pageable);
+        }
+        return ticketRepository.findByUserIdAndStatusInAndScheduleIdIn(
+                userId, ACTIVE_FILTER_STATUSES, matchingSchedules, pageable);
+    }
+
+    private static String parseTicketFilter(String filter) {
+        if (filter == null || filter.isBlank()) {
+            return "ALL";
+        }
+        String upper = filter.trim().toUpperCase(Locale.ROOT);
+        if (!upper.equals("ALL") && !upper.equals("UPCOMING")
+                && !upper.equals("PAST") && !upper.equals("CANCELLED")) {
+            throw new BadRequestException(
+                    "Unknown ticket filter '%s'; allowed: [ALL, UPCOMING, PAST, CANCELLED]".formatted(filter));
+        }
+        return upper;
+    }
+
+    // --- digital passes & staff check-in -------------------------------------------------------
+
+    /**
+     * Generates a cryptographically signed QR pass for a PAID ticket.
+     *
+     * @param ticketId         ticket to issue a pass for
+     * @param requesterId      authenticated caller
+     * @param requesterIsAdmin whether the caller has the ADMIN role
+     * @return signed pass metadata, deterministic verification code, and QR payload
+     * @throws ResourceNotFoundException when no ticket has that id
+     * @throws AccessDeniedException     when the ticket belongs to another user and the caller is not ADMIN
+     * @throws ConflictException         when the ticket is not PAID
+     */
+    @Transactional
+    public TicketPassDto getTicketPass(Long ticketId, Long requesterId, boolean requesterIsAdmin) {
+        Ticket ticket = requireOwnedTicket(ticketId, requesterId, requesterIsAdmin);
+        if (ticket.getStatus() != TicketStatus.PAID) {
+            throw new ConflictException(
+                    "A digital pass is only available for PAID tickets (ticket %d is %s)"
+                            .formatted(ticketId, ticket.getStatus()));
+        }
+        String code = ensureTicketCode(ticket);
+        ScheduleDto schedule = scheduleService.getScheduleById(ticket.getScheduleId());
+        Map<Long, SeatDto> seats = seatsOfTheater(schedule.theater().id());
+        List<TicketSeatDto> ticketSeats = reservationsOf(ticket).stream()
+                .map(reservation -> toSeatDto(reservation, seats.get(reservation.seatId())))
+                .toList();
+        return new TicketPassDto(
+                ticket.getId(),
+                code,
+                ticketPassService.verificationCode(ticket.getId(), code),
+                ticketPassService.signPayload(ticket.getId(), code),
+                schedule.movie().title(),
+                schedule.theater().name(),
+                schedule.startTime(),
+                ticket.getStatus(),
+                ticket.getTotalPrice(),
+                ticket.getCurrency(),
+                ticketSeats,
+                ticket.getPaidAt(),
+                ticket.getCheckedInAt());
+    }
+
+    /**
+     * Verifies a signed QR pass payload or manual ticket code and atomically checks the ticket in.
+     *
+     * @param request     signed QR payload or ticket code
+     * @param staffUserId authenticated ADMIN performing the check-in
+     * @return check-in confirmation with seat and showtime details
+     * @throws BadRequestException       when input is missing or the HMAC signature is invalid/tampered
+     * @throws ResourceNotFoundException when no ticket matches the verified id or ticket code
+     * @throws ConflictException         when the ticket is not PAID or has already been checked in
+     */
+    @Transactional
+    public TicketCheckInDto checkInTicket(TicketCheckInRequest request, Long staffUserId) {
+        if (request == null) {
+            throw new BadRequestException("Either qrPayload or ticketCode must be provided");
+        }
+        boolean hasQr = request.qrPayload() != null && !request.qrPayload().isBlank();
+        boolean hasCode = request.ticketCode() != null && !request.ticketCode().isBlank();
+        if (!hasQr && !hasCode) {
+            throw new BadRequestException("Either qrPayload or ticketCode must be provided");
+        }
+
+        Ticket ticket;
+        boolean verifiedBySignature;
+        if (hasQr) {
+            TicketPassService.VerifiedPassPayload verified = ticketPassService
+                    .verifySignedPayload(request.qrPayload())
+                    .orElseThrow(() -> new BadRequestException("Invalid or tampered ticket QR pass signature"));
+            ticket = ticketRepository.findByIdForUpdate(verified.ticketId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Ticket", verified.ticketId()));
+            if (ticket.getTicketCode() == null
+                    || !verified.ticketCode().equalsIgnoreCase(ticket.getTicketCode())) {
+                throw new BadRequestException("Ticket QR pass code does not match ticket record");
+            }
+            verifiedBySignature = true;
+        } else {
+            String normalizedCode = request.ticketCode().trim().toUpperCase(Locale.ROOT);
+            ticket = ticketRepository.findByTicketCodeForUpdate(normalizedCode)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Ticket not found with code " + normalizedCode));
+            verifiedBySignature = false;
+        }
+
+        if (ticket.getStatus() != TicketStatus.PAID) {
+            throw new ConflictException(
+                    "Ticket %d cannot be checked in because its status is %s"
+                            .formatted(ticket.getId(), ticket.getStatus()));
+        }
+        if (ticket.isCheckedIn()) {
+            throw new ConflictException(
+                    "Ticket %d (%s) has already been checked in at %s"
+                            .formatted(ticket.getId(), ticket.getTicketCode(), format(ticket.getCheckedInAt())));
+        }
+
+        OffsetDateTime now = OffsetDateTime.now();
+        ticket.markCheckedIn(staffUserId, now);
+        ticketRepository.flush();
+        if (ticketsCheckedInCounter != null) {
+            ticketsCheckedInCounter.increment();
+        }
+
+        ScheduleDto schedule = scheduleService.getScheduleById(ticket.getScheduleId());
+        Map<Long, SeatDto> seats = seatsOfTheater(schedule.theater().id());
+        List<TicketSeatDto> ticketSeats = reservationsOf(ticket).stream()
+                .map(reservation -> toSeatDto(reservation, seats.get(reservation.seatId())))
+                .toList();
+
+        log.info("Checked in ticket {} ({}) by staff user {} (verifiedBySignature={})",
+                ticket.getId(), ticket.getTicketCode(), staffUserId, verifiedBySignature);
+        return new TicketCheckInDto(
+                ticket.getId(),
+                ticket.getTicketCode(),
+                schedule.movie().title(),
+                schedule.theater().name(),
+                schedule.startTime(),
+                ticketSeats.size(),
+                ticketSeats,
+                ticket.getCheckedInAt(),
+                ticket.getCheckedInBy(),
+                verifiedBySignature);
+    }
+
+    private String ensureTicketCode(Ticket ticket) {
+        if (ticket.getTicketCode() == null || ticket.getTicketCode().isBlank()) {
+            ticket.setTicketCode(ticketPassService.generateTicketCode());
+            ticketRepository.flush();
+        }
+        return ticket.getTicketCode();
     }
 
     /**
@@ -519,14 +775,17 @@ public class TicketService {
     // --- cancellation --------------------------------------------------------------------------
 
     /**
-     * Cancels a ticket.
+     * Cancels a ticket using multi-phase transactions so external payment gateway calls
+     * ({@code expireCheckoutSession} and {@code refund}) never execute inside a database
+     * transaction or while holding a {@code PESSIMISTIC_WRITE} row lock.
      *
      * <ul>
-     *   <li>{@code PENDING_PAYMENT} &rarr; CANCELLED, the caller's holds for that schedule are
-     *       released.</li>
-     *   <li>{@code PAID} &rarr; only until {@code app.ticket.cancellation-cutoff-hours} before the
-     *       showtime: a full refund is requested through the {@link PaymentGateway}, the ticket
-     *       becomes REFUNDED and its seats are released.</li>
+     *   <li>{@code PENDING_PAYMENT} &rarr; Phase 1 cancels the ticket and releases its holds;
+     *       Phase 2 expires the Stripe Checkout Session outside the transaction.</li>
+     *   <li>{@code PAID} &rarr; Phase 1 validates ownership, cutoff, and remaining refundable
+     *       amount under a short row lock; Phase 2 requests the idempotent refund from
+     *       {@link PaymentGateway} with no DB transaction/lock held; Phase 3 re-locks the row,
+     *       records the refund, marks the ticket REFUNDED, and releases its seats.</li>
      *   <li>anything else (CANCELLED, REFUNDED, EXPIRED) &rarr; 409.</li>
      * </ul>
      *
@@ -538,23 +797,46 @@ public class TicketService {
      *                                   not an ADMIN
      * @throws ConflictException         when the ticket is already finished, or the cutoff passed
      */
-    @Transactional
     public void cancelTicket(Long ticketId, Long requesterId, boolean requesterIsAdmin) {
+        // Phase 1: short transaction under row lock. No external Stripe calls here.
+        CancelPlan plan = Objects.requireNonNull(transactionTemplate.execute(
+                status -> prepareCancellation(ticketId, requesterId, requesterIsAdmin)));
+
+        // Phase 2: external gateway calls run completely outside any DB transaction or row lock.
+        if (plan.sessionToExpire() != null) {
+            expireQuietly(plan.sessionToExpire());
+            return;
+        }
+        if (!plan.refundRequired()) {
+            return;
+        }
+        RefundDto refund = paymentGateway.refund(
+                plan.paymentIntentId(),
+                plan.refundAmount(),
+                refundKey(plan.paymentIntentId(), plan.refundAmount()));
+
+        // Phase 3: short transaction under row lock to record the refund and release seats.
+        transactionTemplate.executeWithoutResult(
+                status -> finalizePaidCancellation(plan, refund));
+    }
+
+    private CancelPlan prepareCancellation(Long ticketId, Long requesterId, boolean requesterIsAdmin) {
         // Locked: a webhook for this ticket may be arriving at the same time. Whichever transaction
         // gets here second sees the status the first one committed, never a stale PENDING_PAYMENT.
         Ticket ticket = requireOwnedTicketForUpdate(ticketId, requesterId, requesterIsAdmin);
         OffsetDateTime now = OffsetDateTime.now();
 
-        switch (ticket.getStatus()) {
+        return switch (ticket.getStatus()) {
             case PENDING_PAYMENT -> {
+                String sessionId = ticket.getStripeSessionId();
                 ticket.markCancelled(now);
                 // Only the holds attached to this ticket go; other holds of the user stay.
                 seatReservationService.releaseSeatsOfTicket(ticketId);
+                seatStreamBroker.publishAfterCommit(ticket.getScheduleId(), "TICKET_CANCELLED", List.of());
                 ticketRepository.flush();
-                // The buyer may still have the hosted page open. Expiring it prevents a payment;
-                // if the provider is unreachable, the webhook safety net refunds a late payment.
-                expireCheckoutSessionQuietly(ticket);
                 log.info("Cancelled pending ticket {} of user {}", ticketId, ticket.getUserId());
+                // The buyer may still have the hosted page open; Phase 2 expires it post-commit.
+                yield CancelPlan.expirePendingSession(ticketId, sessionId);
             }
             case PAID -> {
                 requireBeforeCutoff(ticket, now);
@@ -564,20 +846,77 @@ public class TicketService {
                                     + "please retry in a moment").formatted(ticketId));
                 }
                 BigDecimal remaining = ticket.getTotalPrice().subtract(refundedSoFar(ticketId));
-                RefundDto refund = remaining.signum() > 0
-                        ? paymentGateway.refund(ticket.getStripePaymentIntentId(), remaining,
-                                refundKey(ticket.getStripePaymentIntentId(), remaining))
-                        : null;
-                recordRefund(ticket, remaining, now);
-                ticket.markRefunded(now);
-                seatReservationService.releaseSeatsOfTicket(ticketId);
-                ticketRepository.flush();
-                log.info("Refunded ticket {} of user {} ({} {}, refund {})",
-                        ticketId, ticket.getUserId(), ticket.getTotalPrice(), ticket.getCurrency(),
-                        refund == null ? "already fully refunded" : refund.refundId());
+                if (remaining.signum() <= 0) {
+                    ticket.markRefunded(now);
+                    seatReservationService.releaseSeatsOfTicket(ticketId);
+                    seatStreamBroker.publishAfterCommit(ticket.getScheduleId(), "TICKET_REFUNDED", List.of());
+                    ticketRepository.flush();
+                    incrementRefundedCounter();
+                    log.info("Refunded ticket {} of user {} ({} {}, refund already fully refunded)",
+                            ticketId, ticket.getUserId(), ticket.getTotalPrice(), ticket.getCurrency());
+                    yield CancelPlan.completed();
+                }
+                yield CancelPlan.refundPaidTicket(
+                        ticket.getId(),
+                        ticket.getUserId(),
+                        ticket.getStripePaymentIntentId(),
+                        remaining,
+                        ticket.getTotalPrice(),
+                        ticket.getCurrency());
             }
             default -> throw new ConflictException(
                     "Ticket %d is already %s and cannot be cancelled".formatted(ticketId, ticket.getStatus()));
+        };
+    }
+
+    private void finalizePaidCancellation(CancelPlan plan, RefundDto refund) {
+        Ticket ticket = ticketRepository.findByIdForUpdate(plan.ticketId())
+                .orElseThrow(() -> new ResourceNotFoundException("Ticket", plan.ticketId()));
+        if (ticket.getStatus() == TicketStatus.REFUNDED) {
+            // A charge.refunded webhook or concurrent cancellation already finalized the refund.
+            seatReservationService.releaseSeatsOfTicket(ticket.getId());
+            ticketRepository.flush();
+            return;
+        }
+        if (ticket.getStatus() != TicketStatus.PAID) {
+            throw new ConflictException(
+                    "Ticket %d is already %s and cannot be cancelled".formatted(ticket.getId(), ticket.getStatus()));
+        }
+        OffsetDateTime now = OffsetDateTime.now();
+        BigDecimal remaining = ticket.getTotalPrice().subtract(refundedSoFar(ticket.getId()));
+        BigDecimal amountToRecord = remaining.signum() > 0 ? remaining.min(plan.refundAmount()) : BigDecimal.ZERO;
+        recordRefund(ticket, amountToRecord, now);
+        ticket.markRefunded(now);
+        seatReservationService.releaseSeatsOfTicket(ticket.getId());
+        seatStreamBroker.publishAfterCommit(ticket.getScheduleId(), "TICKET_REFUNDED", List.of());
+        ticketRepository.flush();
+        incrementRefundedCounter();
+        log.info("Refunded ticket {} of user {} ({} {}, refund {})",
+                ticket.getId(), ticket.getUserId(), ticket.getTotalPrice(), ticket.getCurrency(),
+                refund == null ? "already fully refunded" : refund.refundId());
+    }
+
+    private record CancelPlan(
+            Long ticketId,
+            Long userId,
+            String sessionToExpire,
+            boolean refundRequired,
+            String paymentIntentId,
+            BigDecimal refundAmount,
+            BigDecimal totalPrice,
+            String currency
+    ) {
+        static CancelPlan completed() {
+            return new CancelPlan(null, null, null, false, null, null, null, null);
+        }
+
+        static CancelPlan expirePendingSession(Long ticketId, String sessionId) {
+            return new CancelPlan(ticketId, null, sessionId, false, null, null, null, null);
+        }
+
+        static CancelPlan refundPaidTicket(Long ticketId, Long userId, String paymentIntentId,
+                                           BigDecimal refundAmount, BigDecimal totalPrice, String currency) {
+            return new CancelPlan(ticketId, userId, null, true, paymentIntentId, refundAmount, totalPrice, currency);
         }
     }
 
@@ -597,23 +936,27 @@ public class TicketService {
     /**
      * Applies one verified payment event. Safe to call repeatedly with the same event: each
      * transition only fires from its expected source status, so a Stripe redelivery is a no-op.
+     * Compensating refunds execute outside database transactions and row locks using a multi-phase
+     * {@link TransactionTemplate} flow.
      *
      * @param event verified event
      * @return a short description of what happened, for the endpoint's log and answer
      */
-    @Transactional
     public String applyPaymentEvent(PaymentEvent event) {
         return switch (event.type()) {
             case PaymentEvent.CHECKOUT_SESSION_COMPLETED,
                  PaymentEvent.CHECKOUT_SESSION_ASYNC_PAYMENT_SUCCEEDED -> applyCompleted(event);
             case PaymentEvent.CHECKOUT_SESSION_EXPIRED ->
-                    applyTerminal(event, TicketStatus.EXPIRED, "session expired");
+                    Objects.requireNonNull(transactionTemplate.execute(
+                            status -> applyTerminal(event, TicketStatus.EXPIRED, "session expired")));
             case PaymentEvent.CHECKOUT_SESSION_ASYNC_PAYMENT_FAILED ->
-                    applyTerminal(event, TicketStatus.CANCELLED, "payment failed");
+                    Objects.requireNonNull(transactionTemplate.execute(
+                            status -> applyTerminal(event, TicketStatus.CANCELLED, "payment failed")));
             // A card decline can be retried on the same hosted Checkout page. Do not release its
             // seats until the session expires or a terminal async failure is reported.
             case PaymentEvent.PAYMENT_INTENT_PAYMENT_FAILED -> "ignored: payment attempt can be retried";
-            case PaymentEvent.CHARGE_REFUNDED -> applyRefunded(event);
+            case PaymentEvent.CHARGE_REFUNDED ->
+                    Objects.requireNonNull(transactionTemplate.execute(status -> applyRefunded(event)));
             default -> {
                 log.debug("Ignoring unhandled payment event type {} ({})", event.type(), event.id());
                 yield "ignored: unhandled event type " + event.type();
@@ -622,20 +965,31 @@ public class TicketService {
     }
 
     private String applyCompleted(PaymentEvent event) {
+        // Phase 1: short transaction under row lock. Confirms the ticket in the happy path or
+        // produces a CompensatingRefundPlan without making any external gateway call inside the lock.
+        CompletedDecision decision = Objects.requireNonNull(transactionTemplate.execute(
+                status -> evaluateOrConfirmCompleted(event)));
+        if (decision.refundPlan() == null) {
+            return decision.result();
+        }
+        return refundPaymentWithoutSeats(decision.refundPlan(), event);
+    }
+
+    private CompletedDecision evaluateOrConfirmCompleted(PaymentEvent event) {
         Optional<Ticket> found = findTicketOf(event);
         if (found.isEmpty()) {
-            return notFound(event);
+            return CompletedDecision.done(notFound(event));
         }
         Ticket ticket = found.get();
         if (ticket.getStatus() == TicketStatus.PAID) {
             // Redelivery of an event that was already applied.
             log.debug("Ticket {} is already PAID; event {} changes nothing", ticket.getId(), event.id());
-            return "ignored: ticket %d is already PAID".formatted(ticket.getId());
+            return CompletedDecision.done("ignored: ticket %d is already PAID".formatted(ticket.getId()));
         }
         if (ticket.getStatus() == TicketStatus.REFUNDED) {
             // The money was already given back; a late completed event must not refund it again.
             log.debug("Ticket {} is already REFUNDED; event {} changes nothing", ticket.getId(), event.id());
-            return "ignored: ticket %d is already REFUNDED".formatted(ticket.getId());
+            return CompletedDecision.done("ignored: ticket %d is already REFUNDED".formatted(ticket.getId()));
         }
         if (ticket.getStatus().isFinal()) {
             // The buyer cancelled or the session expired, but a payment still landed. Most likely
@@ -644,13 +998,13 @@ public class TicketService {
             if (!"paid".equalsIgnoreCase(event.paymentStatus())) {
                 log.info("Ticket {} is {} and event {} is not paid; nothing to refund",
                         ticket.getId(), ticket.getStatus(), event.id());
-                return "ignored: ticket %d is %s and the payment is not completed"
-                        .formatted(ticket.getId(), ticket.getStatus());
+                return CompletedDecision.done("ignored: ticket %d is %s and the payment is not completed"
+                        .formatted(ticket.getId(), ticket.getStatus()));
             }
             log.warn("Payment succeeded for {} ticket {}; refunding it automatically (event {})",
                     ticket.getStatus(), ticket.getId(), event.id());
-            return refundPaymentWithoutSeats(ticket, event,
-                    "the ticket was already " + ticket.getStatus());
+            return prepareCompensatingRefund(ticket, event,
+                    "the ticket was already " + ticket.getStatus(), null);
         }
 
         // checkout.session.completed can arrive for delayed methods while the session is still
@@ -658,7 +1012,8 @@ public class TicketService {
         if (!"paid".equalsIgnoreCase(event.paymentStatus())) {
             log.warn("Event {} reports payment_status={} for ticket {}; leaving it PENDING_PAYMENT",
                     event.id(), event.paymentStatus(), ticket.getId());
-            return "ignored: payment not completed (payment_status=%s)".formatted(event.paymentStatus());
+            return CompletedDecision.done(
+                    "ignored: payment not completed (payment_status=%s)".formatted(event.paymentStatus()));
         }
 
         // Never let an event for one Checkout Session pay a different session's ticket. The ticket
@@ -668,8 +1023,8 @@ public class TicketService {
                 && !event.sessionId().equals(ticket.getStripeSessionId())) {
             log.error("Event {} is for session {} but ticket {} was opened with session {}; ignoring it",
                     event.id(), event.sessionId(), ticket.getId(), ticket.getStripeSessionId());
-            return "ignored: session %s does not match ticket %d"
-                    .formatted(event.sessionId(), ticket.getId());
+            return CompletedDecision.done("ignored: session %s does not match ticket %d"
+                    .formatted(event.sessionId(), ticket.getId()));
         }
 
         // The amount and currency must be exactly what this ticket was priced at. A mismatch means
@@ -682,16 +1037,16 @@ public class TicketService {
                         event.id(), event.amountTotal(), event.currency(),
                         ticket.getId(), ticket.getTotalPrice(), ticket.getCurrency());
                 if (event.paymentIntentId() == null) {
-                    return manualFollowUp(ticket, event, "amount/currency mismatch");
+                    return CompletedDecision.done(manualFollowUp(ticket, event, "amount/currency mismatch"));
                 }
-                return refundPaymentWithoutSeats(ticket, event, "amount/currency mismatch",
+                return prepareCompensatingRefund(ticket, event, "amount/currency mismatch",
                         fromMinorUnits(event.amountTotal(), event.currency()));
             }
         }
 
         // A paid ticket needs its payment intent: without it the buyer could never be refunded.
         if (event.paymentIntentId() == null) {
-            return manualFollowUp(ticket, event, "no payment intent id");
+            return CompletedDecision.done(manualFollowUp(ticket, event, "no payment intent id"));
         }
 
         // Are ALL the seats this ticket was priced for still held? Asked before anything is written,
@@ -702,9 +1057,10 @@ public class TicketService {
         List<SeatReservationDto> attached = seatReservationService.listReservationsOfTicket(ticket.getId());
         List<SeatReservationDto> live = seatReservationService.listLiveHeldSeatsOfTicket(ticket.getId());
         if (attached.isEmpty() || live.size() != attached.size()) {
-            return refundPaymentWithoutSeats(ticket, event, "the seat holds are gone");
+            return prepareCompensatingRefund(ticket, event, "the seat holds are gone", null);
         }
 
+        ensureTicketCode(ticket);
         ticket.markPaid(event.paymentIntentId(), OffsetDateTime.now());
         if (ticket.getStripeSessionId() == null && event.sessionId() != null) {
             // Only fill a missing reference; never overwrite the session this ticket was opened
@@ -713,58 +1069,69 @@ public class TicketService {
         }
         ticketRepository.flush();
         seatReservationService.confirmSeatsOfTicket(ticket.getId());
+        seatStreamBroker.publishAfterCommit(ticket.getScheduleId(), "PAYMENT_CONFIRMED", List.of());
+        if (ticketsPaidCounter != null) {
+            ticketsPaidCounter.increment();
+        }
         log.info("Ticket {} is PAID and its seats are CONFIRMED (event {})", ticket.getId(), event.id());
-        return "applied: ticket %d is PAID".formatted(ticket.getId());
+        return CompletedDecision.done("applied: ticket %d is PAID".formatted(ticket.getId()));
     }
 
-    /**
-     * Safety net for money that arrives when the ticket cannot be delivered — the seats are gone,
-     * the ticket was already cancelled or expired, or the amount/currency does not match. Normally
-     * impossible, because {@link TicketCheckoutWindow} makes the seat holds live exactly as long as
-     * the payment page and cancellation expires the page.
-     *
-     * <p><strong>The money is never kept.</strong> The ticket does not become PAID: a refund is
-     * requested and the ticket becomes REFUNDED in the same transaction, so it can never be left
-     * PAID-without-seats. The answer is still 200 — the delivery was genuine and there is nothing
-     * for Stripe to retry.
-     *
-     * <p>Two deliberate exceptions to that:
-     * <ul>
-     *   <li>The refund call is <em>not</em> caught. A
-     *       {@link com.example.moviereservation.common.ServiceUnavailableException} (no provider
-     *       configured, provider down) propagates, this transaction rolls back, the endpoint answers
-     *       5xx and Stripe redelivers the event later — which is exactly the retry this case
-     *       needs.</li>
-     *   <li>An event without a payment intent id cannot be refunded at all. Marking the ticket PAID
-     *       would be worse (a paid ticket with no seats), so the ticket is left untouched for a
-     *       human, the incident is logged at ERROR and the answer names it. Still 200: a redelivery
-     *       of the same event would not conjure up a payment intent either.</li>
-     * </ul>
-     */
-    private String refundPaymentWithoutSeats(Ticket ticket, PaymentEvent event, String reason) {
-        return refundPaymentWithoutSeats(ticket, event, reason, null);
-    }
-
-    private String refundPaymentWithoutSeats(Ticket ticket, PaymentEvent event, String reason,
-                                             BigDecimal amountOverride) {
+    private CompletedDecision prepareCompensatingRefund(Ticket ticket, PaymentEvent event, String reason,
+                                                        BigDecimal amountOverride) {
         String paymentIntentId = event.paymentIntentId() != null
                 ? event.paymentIntentId()
                 : ticket.getStripePaymentIntentId();
         if (paymentIntentId == null) {
-            return manualFollowUp(ticket, event, reason + " and no payment intent id");
+            return CompletedDecision.done(manualFollowUp(ticket, event, reason + " and no payment intent id"));
         }
         BigDecimal refundAmount = amountOverride != null
                 ? amountOverride
                 : event.amountTotal() != null && event.currency() != null
                         ? fromMinorUnits(event.amountTotal(), event.currency())
                         : ticket.getTotalPrice();
+        return CompletedDecision.needsRefund(new CompensatingRefundPlan(
+                ticket.getId(), paymentIntentId, refundAmount, reason));
+    }
 
-        // The key is stable per payment and amount: if Stripe succeeded but this transaction rolled
-        // back, the redelivered event asks for the same refund and Stripe returns the original one
+    /**
+     * Safety net for money that arrives when the ticket cannot be delivered — the seats are gone,
+     * the ticket was already cancelled or expired, or the amount/currency does not match.
+     *
+     * <p><strong>Runs outside database transactions and row locks:</strong> Phase 2 requests the
+     * idempotent refund from {@link PaymentGateway}; Phase 3 opens a short transaction under row
+     * lock to record the refund, flip the ticket to {@code REFUNDED}, and release any seats.
+     *
+     * <p>The refund call is deliberately not caught: a
+     * {@link com.example.moviereservation.common.ServiceUnavailableException} propagates so the
+     * webhook answers 5xx and Stripe redelivers later with the exact same idempotency key.
+     */
+    private String refundPaymentWithoutSeats(CompensatingRefundPlan plan, PaymentEvent event) {
+        // Phase 2: external refund call outside any DB transaction or row lock.
+        // The key is stable per payment and amount: if Stripe succeeded but Phase 3 failed,
+        // the redelivered event asks for the same refund and Stripe returns the original one
         // instead of moving the money a second time.
-        RefundDto refund = paymentGateway.refund(paymentIntentId, refundAmount,
-                refundKey(paymentIntentId, refundAmount));
-        ticket.setStripePaymentIntentId(paymentIntentId);
+        RefundDto refund = paymentGateway.refund(
+                plan.paymentIntentId(),
+                plan.refundAmount(),
+                refundKey(plan.paymentIntentId(), plan.refundAmount()));
+
+        // Phase 3: short transaction under row lock to persist the refund and release seats.
+        return Objects.requireNonNull(transactionTemplate.execute(
+                status -> finalizeCompensatingRefund(plan, event, refund)));
+    }
+
+    private String finalizeCompensatingRefund(CompensatingRefundPlan plan, PaymentEvent event, RefundDto refund) {
+        Optional<Ticket> found = ticketRepository.findByIdForUpdate(plan.ticketId());
+        if (found.isEmpty()) {
+            return notFound(event);
+        }
+        Ticket ticket = found.get();
+        if (ticket.getStatus() == TicketStatus.REFUNDED
+                && refundedSoFar(ticket.getId()).compareTo(plan.refundAmount()) >= 0) {
+            return "ignored: ticket %d is already REFUNDED".formatted(ticket.getId());
+        }
+        ticket.setStripePaymentIntentId(plan.paymentIntentId());
         if (ticket.getStripeSessionId() == null && event.sessionId() != null) {
             ticket.setStripeSessionId(event.sessionId());
         }
@@ -772,17 +1139,44 @@ public class TicketService {
         // Compensating refunds can occur before the normal PAID transition. Preserve the capture
         // timestamp for historical gross reporting when the amount/currency match this ticket.
         if (event.currency() != null && event.currency().equalsIgnoreCase(ticket.getCurrency())
-                && refundAmount.compareTo(ticket.getTotalPrice()) == 0) {
+                && plan.refundAmount().compareTo(ticket.getTotalPrice()) == 0) {
             ticket.recordCapturedAt(now);
         }
-        recordRefund(ticket, refundAmount, now);
+        BigDecimal delta = plan.refundAmount().subtract(refundedSoFar(ticket.getId()));
+        if (delta.signum() > 0) {
+            recordRefund(ticket, delta, now);
+        }
         ticket.markRefunded(now);
         releaseEverythingOf(ticket);
+        seatStreamBroker.publishAfterCommit(ticket.getScheduleId(), "TICKET_REFUNDED", List.of());
         ticketRepository.flush();
+        incrementRefundedCounter();
         log.warn("Ticket {} cannot be delivered ({}); refunded {} {} in full (refund {}, event {})",
-                ticket.getId(), reason, refundAmount, ticket.getCurrency(), refund.refundId(), event.id());
+                ticket.getId(), plan.reason(), plan.refundAmount(), ticket.getCurrency(),
+                refund.refundId(), event.id());
         return ("refunded: ticket %d cannot be delivered (%s), so the payment was refunded in full")
-                .formatted(ticket.getId(), reason);
+                .formatted(ticket.getId(), plan.reason());
+    }
+
+    private record CompensatingRefundPlan(
+            Long ticketId,
+            String paymentIntentId,
+            BigDecimal refundAmount,
+            String reason
+    ) {
+    }
+
+    private record CompletedDecision(
+            String result,
+            CompensatingRefundPlan refundPlan
+    ) {
+        static CompletedDecision done(String result) {
+            return new CompletedDecision(result, null);
+        }
+
+        static CompletedDecision needsRefund(CompensatingRefundPlan plan) {
+            return new CompletedDecision(null, plan);
+        }
     }
 
     private String manualFollowUp(Ticket ticket, PaymentEvent event, String reason) {
@@ -812,6 +1206,10 @@ public class TicketService {
             ticket.markCancelled(now);
         }
         releaseEverythingOf(ticket);
+        seatStreamBroker.publishAfterCommit(
+                ticket.getScheduleId(),
+                target == TicketStatus.EXPIRED ? "TICKET_EXPIRED" : "TICKET_CANCELLED",
+                List.of());
         ticketRepository.flush();
         log.info("Ticket {} is {} ({}, event {})", ticket.getId(), target, reason, event.id());
         return "applied: ticket %d is %s".formatted(ticket.getId(), target);
@@ -849,9 +1247,17 @@ public class TicketService {
         }
         ticket.markRefunded(now);
         releaseEverythingOf(ticket);
+        seatStreamBroker.publishAfterCommit(ticket.getScheduleId(), "TICKET_REFUNDED", List.of());
         ticketRepository.flush();
+        incrementRefundedCounter();
         log.info("Ticket {} is REFUNDED and its seats are released (event {})", ticket.getId(), event.id());
         return "applied: ticket %d is REFUNDED".formatted(ticket.getId());
+    }
+
+    private void incrementRefundedCounter() {
+        if (ticketsRefundedCounter != null) {
+            ticketsRefundedCounter.increment();
+        }
     }
 
     private BigDecimal refundedSoFar(Long ticketId) {
@@ -944,22 +1350,7 @@ public class TicketService {
         return "refund-%s-%s".formatted(paymentIntentId, amount.stripTrailingZeros().toPlainString());
     }
 
-    private void expireCheckoutSessionQuietly(Ticket ticket) {
-        if (ticket.getStripeSessionId() == null || ticket.getStripeSessionId().isBlank()) {
-            return;
-        }
-        try {
-            paymentGateway.expireCheckoutSession(ticket.getStripeSessionId());
-        } catch (RuntimeException ex) {
-            // The cancellation itself must still succeed. If the page cannot be expired and a
-            // payment lands later, applyCompleted() refunds it automatically.
-            log.warn("Ticket {} was cancelled but its Checkout Session {} could not be expired; "
-                            + "a late payment will be refunded by the webhook",
-                    ticket.getId(), ticket.getStripeSessionId(), ex);
-        }
-    }
-
-    /** Best-effort expiry used after a checkout transaction has committed. */
+    /** Best-effort expiry used after a checkout or cancellation transaction has committed. */
     private void expireQuietly(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             return;
@@ -1042,7 +1433,9 @@ public class TicketService {
                 ticketSeats,
                 ticket.getCreatedAt(),
                 ticket.getPaidAt(),
-                ticket.getCancelledAt());
+                ticket.getCancelledAt(),
+                ticket.getTicketCode(),
+                ticket.getCheckedInAt());
     }
 
     /** The seats a ticket shows: the rows attached to it at checkout ({@code ticket_id}). */

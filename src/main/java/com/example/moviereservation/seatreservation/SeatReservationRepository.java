@@ -85,6 +85,20 @@ interface SeatReservationRepository extends JpaRepository<SeatReservation, Long>
                                            @Param("released") ReservationStatus released);
 
     /**
+     * Lists {@code [scheduleId, seatId]} pairs of expired holds so the sweeper can publish
+     * post-commit SSE notifications per affected schedule.
+     */
+    @Query("""
+            select r.scheduleId, r.seatId
+              from SeatReservation r
+             where r.status = :held
+               and r.expiresAt is not null
+               and r.expiresAt <= :now
+            """)
+    List<Object[]> findExpiredHoldTargets(@Param("held") ReservationStatus held,
+                                          @Param("now") OffsetDateTime now);
+
+    /**
      * Flips every HELD row whose {@code expiresAt} has passed to RELEASED (the scheduled sweeper).
      *
      * @return how many holds were released

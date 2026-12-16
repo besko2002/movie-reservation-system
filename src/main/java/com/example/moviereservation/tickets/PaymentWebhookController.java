@@ -70,11 +70,12 @@ public class PaymentWebhookController {
 
     @PostMapping(value = "/webhook", consumes = MediaType.ALL_VALUE)
     @Operation(summary = "Stripe webhook (public, signature authenticated)",
-            description = "Applies checkout.session.completed (ticket PAID, seats CONFIRMED), "
-                    + "checkout.session.expired (EXPIRED, seats released), "
-                    + "payment_intent.payment_failed (CANCELLED, seats released) and "
-                    + "charge.refunded (REFUNDED, seats released). Idempotent: every transition is "
-                    + "guarded by the ticket's current status, so a Stripe redelivery changes nothing. "
+            description = "Applies checkout.session.completed and checkout.session.async_payment_succeeded "
+                    + "(ticket PAID, seats CONFIRMED), checkout.session.expired (EXPIRED, seats released), "
+                    + "checkout.session.async_payment_failed (CANCELLED, seats released), and "
+                    + "charge.refunded (REFUNDED, seats released). payment_intent.payment_failed is ignored so "
+                    + "card declines remain retryable on the hosted Checkout page. Idempotent: every transition "
+                    + "is guarded by the ticket's current status, so a Stripe redelivery changes nothing. "
                     + "Unknown event types are accepted and ignored.")
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "Delivery verified; applied or ignored"),
